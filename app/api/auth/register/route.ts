@@ -1,0 +1,136 @@
+import crypto from "node:crypto";
+import { NextResponse } from "next/server";
+import { attachSessionCookie, createSessionToken } from "@/services/database-auth/auth";
+import { getDb, hashPassword, runInTransaction } from "@/services/database-auth/local-db";
+import { checkRateLimit } from "@/services/database-auth/rate-limit";
+import { generateAvatarDataUrl, sanitizeText } from "@/shared/utils/security";
+
+const USERNAME_RE = /^[a-z0-9](?:[a-z0-9._-]{1,22}[a-z0-9])?$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+export async function POST(request: Request) {
+  const rl = checkRateLimit(request, "register", 6, 10 * 60 * 1000);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { ok: false, message: `Too many signup attempts. Please wait ${rl.retryAfterSec}s.` },
+      { status: 429 }
+    );
+  }
+
+  try {
+    const body = (await request.json()) as {
+      email?: string;
+      password?: string;
+      name?: string;
+      handle?: string;
+    };
+
+    const email = (body.email ?? "").trim().toLowerCase();
+    const password = body.password ?? "";
+    const name = sanitizeText(body.name ?? "", 40);
+    const cleaned = (body.handle ?? "")
+      .trim()
+      .replace(/^@+/, "")
+      .toLowerCase();
+
+    if (!name) {
+      return NextResponse.json(
+        { ok: false, message: "Please enter your name." },
+        { status: 400 }
+      );
+    }
+
+    if (cleaned.length < 3 || cleaned.length > 24 || !USERNAME_RE.test(cleaned)) {
+      return NextResponse.json(
+        {
+          ok: false,
+          message:
+            "Username must be 3–24 characters using letters, numbers, dot (.), underscore (_), or hyphen (-), starting and ending with a letter or number.",
+        },
+        { status: 400 }
+      );
+    }
+
+    if (email.length > 120 || !EMAIL_RE.test(email)) {
+      return NextResponse.json(
+        { ok: false, message: "Please enter a valid email address." },
+        { status: 400 }
+      );
+    }
+
+    if (password.length < 6 || password.length > 128) {
+      return NextResponse.json(
+        { ok: false, message: "Password must be between 6 and 128 characters." },
+        { status: 400 }
+      );
+    }
+
+    const handle = `@${cleaned}`;
+    const db = getDb();
+
+    const emailExists = db
+      .prepare("SELECT id FROM users WHERE lower(email) = lower(?)")
+      .get(email);
+    if (emailExists) {
+      return NextResponse.json(
+        { ok: false, message: "An account with this email already exists." },
+        { status: 409 }
+      );
+    }
+
+    const handleExists = db
+      .prepare("SELECT id FROM users WHERE lower(handle) = lower(?)")
+      .get(handle);
+    if (handleExists) {
+      return NextResponse.json(
+        { ok: false, message: `${handle} is already taken. Please pick another username.` },
+        { status: 409 }
+      );
+    }
+
+    const userId = `user-${crypto.randomUUID()}`;
+    const now = Date.now();
+    const defaultAvatar = generateAvatarDataUrl(name, "#eb6a52");
+    const passwordHash = hashPassword(password);
+
+    runInTransaction(db, () => {
+      db.prepare(
+        `INSERT INTO users (id, email, password_hash, name, handle, role, bio, avatar_url, posts_count, followers_count, following_count, protected_mode, layout_mode, drift_theme, drift_enabled, created_at)
+         VALUES (?, ?, ?, ?, ?, 'CREATOR', ?, ?, 0, '0', 0, 1, 'messy', 'water', 1, ?)`
+      ).run(
+        userId,
+        email,
+        passwordHash,
+        name,
+        handle,
+        "Welcome to my Meridian profile. Click Edit to personalize your photos and theme.",
+        defaultAvatar,
+        now
+      );
+
+      db.prepare(
+        `INSERT INTO postcards (id, owner_id, title, location, image_url, accent_color, glow_color, position)
+         VALUES (?, ?, 'Crimson Dusk', 'MARRAKESH', 'https://images.unsplash.com/photo-1539020140153-e479b8c22e70?auto=format&fit=crop&w=900&q=80', '#eb6a52', '#6e2920', 0)`
+      ).run(`pc-${crypto.randomUUID()}`, userId);
+
+      db.prepare(
+        `INSERT INTO albums (id, owner_id, name, position) VALUES (?, ?, 'Highlights', 0)`
+      ).run(`alb-${crypto.randomUUID()}`, userId);
+
+      db.prepare(`INSERT INTO user_settings (user_id) VALUES (?)`).run(userId);
+    });
+
+    const token = createSessionToken(userId);
+    const res = NextResponse.json({
+      ok: true,
+      user: { id: userId, email, name, handle, role: "CREATOR", avatarUrl: defaultAvatar },
+    });
+    attachSessionCookie(res, token, request);
+    return res;
+  } catch {
+    return NextResponse.json(
+      { ok: false, message: "Could not create your account right now." },
+      { status: 500 }
+    );
+  }
+}
