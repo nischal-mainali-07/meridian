@@ -6,7 +6,6 @@ import {
   useContext,
   useEffect,
   useMemo,
-  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -16,8 +15,6 @@ import {
   ChevronUp,
   ListMusic,
   Music,
-  Pause,
-  Play,
   SkipBack,
   SkipForward,
   X,
@@ -63,13 +60,7 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
   const [minimized, setMinimized] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
 
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-
   const stopMusic = useCallback(() => {
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.currentTime = 0;
-    }
     setIsPlaying(false);
     setCurrentTrack(null);
     setQueueOpen(false);
@@ -111,14 +102,7 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
   );
 
   const togglePlay = useCallback(() => {
-    setIsPlaying((prev) => {
-      const next = !prev;
-      if (audioRef.current) {
-        if (next) audioRef.current.play().catch(() => {});
-        else audioRef.current.pause();
-      }
-      return next;
-    });
+    setIsPlaying((prev) => !prev);
   }, []);
 
   const nextTrack = useCallback(() => {
@@ -140,16 +124,6 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
       setIsPlaying(true);
     }
   }, [currentTrack, playlist]);
-
-  useEffect(() => {
-    const el = audioRef.current;
-    if (!el || !currentTrack?.audioUrl) return;
-    if (isPlaying) {
-      el.play().catch(() => {});
-    } else {
-      el.pause();
-    }
-  }, [currentTrack?.id, currentTrack?.audioUrl, isPlaying]);
 
   const spotifyEmbed = useMemo(() => {
     if (!currentTrack?.spotifyId) return null;
@@ -265,28 +239,12 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
           <div className="glass-panel overflow-hidden rounded-2xl border border-white/15 shadow-2xl">
             <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
               <div className="flex min-w-0 items-center gap-2.5">
-                {currentTrack.audioUrl ? (
-                  <button
-                    type="button"
-                    onClick={togglePlay}
-                    aria-label={isPlaying ? "Pause music" : "Play music"}
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#0b0c10]"
-                    style={{ backgroundColor: "var(--accent)" }}
-                  >
-                    {isPlaying ? (
-                      <Pause className="h-3.5 w-3.5 fill-current" />
-                    ) : (
-                      <Play className="h-3.5 w-3.5 translate-x-0.5 fill-current" />
-                    )}
-                  </button>
-                ) : (
-                  <span
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#0b0c10]"
-                    style={{ backgroundColor: "var(--accent)" }}
-                  >
-                    <Music className="h-3.5 w-3.5" />
-                  </span>
-                )}
+                <span
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#0b0c10]"
+                  style={{ backgroundColor: "var(--accent)" }}
+                >
+                  <Music className="h-3.5 w-3.5" />
+                </span>
 
                 <div className="min-w-0">
                   <p className="truncate text-xs font-semibold text-white">
@@ -387,26 +345,6 @@ export function MusicPlayerProvider({ children }: { children: ReactNode }) {
                   className="block rounded-xl border-0"
                 />
               </div>
-            )}
-
-            {currentTrack.audioUrl && (
-              <audio
-                ref={audioRef}
-                src={currentTrack.audioUrl}
-                autoPlay={isPlaying}
-                onEnded={() => {
-                  if (playlist.length > 1) nextTrack();
-                  else setIsPlaying(false);
-                }}
-                onPlay={() => setIsPlaying(true)}
-                onPause={() => setIsPlaying(false)}
-                controls={!minimized}
-                className={
-                  minimized
-                    ? "hidden"
-                    : "block h-9 w-full border-t border-white/10 bg-black/40 px-2"
-                }
-              />
             )}
           </div>
         </div>

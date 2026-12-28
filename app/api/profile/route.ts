@@ -150,7 +150,7 @@ export async function GET(request: Request) {
     .all(ownerId);
   const tracks = db
     .prepare(
-      "SELECT id, title, artist, spotify_id AS spotifyId, COALESCE(embed_kind, 'track') AS embedKind, audio_url AS audioUrl FROM tracks WHERE owner_id = ? ORDER BY position ASC"
+      "SELECT id, title, artist, spotify_id AS spotifyId, COALESCE(embed_kind, 'track') AS embedKind FROM tracks WHERE owner_id = ? AND spotify_id IS NOT NULL ORDER BY position ASC"
     )
     .all(ownerId);
   const rawNote = db
@@ -209,8 +209,10 @@ export async function GET(request: Request) {
                 title: rawNote.track_title,
                 artist: rawNote.track_artist ?? "",
                 spotifyId: rawNote.spotify_id ?? undefined,
-                embedKind: rawNote.embed_kind ?? "track",
-                audioUrl: rawNote.audio_url ?? undefined,
+                embedKind:
+                  rawNote.embed_kind === "playlist" || rawNote.embed_kind === "album"
+                    ? rawNote.embed_kind
+                    : "track",
               }
             : undefined,
         }
@@ -388,8 +390,8 @@ export async function PUT(request: Request) {
           ins.run(
             safeId,
             uid,
-            sanitizeText(c.title, 36) || "Untitled Card",
-            sanitizeText(c.location, 28).toUpperCase() || "ARCHIVE",
+            sanitizeText(c.title, 36),
+            sanitizeText(c.location, 28).toUpperCase(),
             safeImg,
             safeColor,
             deriveDarkGlow(safeColor),
@@ -406,22 +408,21 @@ export async function PUT(request: Request) {
         );
         body.tracks.slice(0, 30).forEach((t, i) => {
           const safeTitle = sanitizeText(t.title, 60);
-          if (!safeTitle) return;
-          const safeId = ensureOwnedRowId(db, "tracks", t.id, uid, "tr", usedIds);
           const safeSpotify =
             t.spotifyId && /^[a-zA-Z0-9]{22}$/.test(t.spotifyId) ? t.spotifyId : null;
-          const safeKind = ["track", "playlist", "album", "audio"].includes(t.embedKind ?? "")
+          if (!safeTitle || !safeSpotify) return;
+          const safeId = ensureOwnedRowId(db, "tracks", t.id, uid, "tr", usedIds);
+          const safeKind = ["track", "playlist", "album"].includes(t.embedKind ?? "")
             ? t.embedKind!
             : "track";
-          const safeAudio = sanitizeMediaPath(t.audioUrl) || null;
           ins.run(
             safeId,
             uid,
             safeTitle,
-            sanitizeText(t.artist, 40) || "Artist",
+            sanitizeText(t.artist, 40) || "Spotify",
             safeSpotify,
             safeKind,
-            safeAudio,
+            null,
             i
           );
         });
@@ -454,24 +455,26 @@ export async function PUT(request: Request) {
               body.note.track?.spotifyId && /^[a-zA-Z0-9]{22}$/.test(body.note.track.spotifyId)
                 ? body.note.track.spotifyId
                 : null;
-            const safeKind = ["track", "playlist", "album", "audio"].includes(
+            const safeKind = ["track", "playlist", "album"].includes(
               body.note.track?.embedKind ?? ""
             )
               ? body.note.track!.embedKind!
               : "track";
-            const safeAudio = sanitizeMediaPath(body.note.track?.audioUrl) || null;
 
             db.prepare(
-              "INSERT INTO notes (id, owner_id, text, track_title, track_artist, spotify_id, embed_kind, audio_url, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+              "INSERT INTO notes (id, owner_id, text, track_title, track_artist, spotify_id, embed_kind, audio_url, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)"
             ).run(
               safeNoteId,
               uid,
               safeText,
-              body.note.track?.title ? sanitizeText(body.note.track.title, 60) : null,
-              body.note.track?.artist ? sanitizeText(body.note.track.artist, 40) : null,
+              safeSpotify && body.note.track?.title
+                ? sanitizeText(body.note.track.title, 60)
+                : null,
+              safeSpotify && body.note.track?.artist
+                ? sanitizeText(body.note.track.artist, 40)
+                : null,
               safeSpotify,
               safeKind,
-              safeAudio,
               createdAt,
               expiresAt
             );
@@ -487,8 +490,8 @@ export async function PUT(request: Request) {
         );
         body.highlights.slice(0, 20).forEach((h, i) => {
           const safeMedia = sanitizeMediaPath(h.imageUrl);
+          if (!safeMedia) return;
           const safeLabel = sanitizeText(h.label, 24);
-          if (!safeMedia || !safeLabel) return;
           const safeId = ensureOwnedRowId(db, "highlights", h.id, uid, "hl", usedIds);
           const safeKind = h.mediaKind === "video" ? "video" : "image";
           ins.run(safeId, uid, safeLabel, safeMedia, safeKind, sanitizeText(h.caption, 80), i);
@@ -545,8 +548,8 @@ export async function PUT(request: Request) {
             safeId,
             uid,
             resolvedAlbumId,
-            sanitizeText(p.title, 40) || "Untitled",
-            sanitizeText(p.location, 28) || "Archive",
+            sanitizeText(p.title, 40),
+            sanitizeText(p.location, 28),
             safeImg,
             p.bookmarked ? 1 : 0,
             Number(p.tiltDeg) || 0,

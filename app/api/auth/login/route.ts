@@ -71,6 +71,12 @@ export async function POST(request: Request) {
         user.email,
         purpose
       );
+      if (!challenge.ok) {
+        return NextResponse.json(
+          { ok: false, message: challenge.error },
+          { status: 503 }
+        );
+      }
       return NextResponse.json({
         ok: true,
         requiresVerification: true,
@@ -78,8 +84,6 @@ export async function POST(request: Request) {
         challengeId: challenge.challengeId,
         maskedEmail: challenge.maskedEmail,
         handle: user.handle,
-        deliveredByEmail: challenge.deliveredByEmail,
-        previewCode: challenge.previewCode,
       });
     }
 

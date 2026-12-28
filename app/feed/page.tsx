@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type ChangeEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from "react";
 import Link from "next/link";
 import {
   Bookmark,
@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import { AppShell } from "@/shared/components/AppShell";
 import { Modal } from "@/shared/components/Modal";
+import { uploadClientMedia } from "@/shared/utils/uploadMedia";
 
 interface ReelComment {
   id: string;
@@ -86,6 +87,8 @@ export default function ReelsPage() {
   const [location, setLocation] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [dragActive, setDragActive] = useState(false);
 
   const toastTimerRef = useRef<number | null>(null);
   const videoRefs = useRef<Map<string, HTMLVideoElement>>(new Map());
@@ -222,65 +225,63 @@ export default function ReelsPage() {
     showToast(d.message ?? "Report submitted.");
   };
 
-  const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const processReelFile = async (file: File) => {
     setNotice(null);
-
-    const isVideo = file.type.startsWith("video/");
-    const maxLimit = isVideo ? 50 * 1024 * 1024 : 10 * 1024 * 1024;
-    if (file.size > maxLimit) {
-      setNotice(isVideo ? "Videos must be 50 MB or smaller." : "Photos must be 10 MB or smaller.");
-      e.target.value = "";
-      return;
-    }
-
     setUploading(true);
+    setUploadProgress(1);
 
+    const isVideo =
+      file.type.startsWith("video/") ||
+      /\.(mp4|mov|webm|m4v|mkv|avi|ogv)$/i.test(file.name);
+
+    // Probe video duration in parallel with a short timeout so upload never stalls
     if (isVideo) {
       const checkUrl = URL.createObjectURL(file);
       const vid = document.createElement("video");
       vid.preload = "metadata";
       vid.src = checkUrl;
-      await new Promise<void>((resolve) => {
-        vid.onloadedmetadata = () => {
-          const secs = Math.round(vid.duration || 15);
-          setDurationSec(Math.min(30, Math.max(1, secs)));
-          if (secs > 30) {
-            setNotice("Videos over 30s automatically loop the first 30 seconds.");
-          }
-          URL.revokeObjectURL(checkUrl);
-          resolve();
-        };
-        vid.onerror = () => {
-          URL.revokeObjectURL(checkUrl);
-          resolve();
-        };
-      });
+      const cleanupProbe = () => {
+        vid.onloadedmetadata = null;
+        vid.onerror = null;
+        URL.revokeObjectURL(checkUrl);
+      };
+      vid.onloadedmetadata = () => {
+        const secs = Math.round(vid.duration || 15);
+        setDurationSec(Math.min(180, Math.max(1, secs)));
+        cleanupProbe();
+      };
+      vid.onerror = cleanupProbe;
+      window.setTimeout(cleanupProbe, 3000);
     }
 
-    const form = new FormData();
-    form.append("file", file);
-    try {
-      const res = await fetch("/api/media/upload", { method: "POST", body: form });
-      const d = (await res.json()) as {
-        ok: boolean;
-        url?: string;
-        kind?: "video" | "image";
-        message?: string;
-      };
-      if (d.ok && d.url) {
-        setMediaUrl(d.url);
-        setMediaKind(d.kind ?? (isVideo ? "video" : "image"));
-      } else {
-        setNotice(d.message ?? "Upload failed.");
-      }
-    } catch {
-      setNotice("Could not upload file.");
-    } finally {
-      setUploading(false);
-      e.target.value = "";
+    const res = await uploadClientMedia(file, {
+      allowedKinds: ["video", "image"],
+      onProgress: (pct) => setUploadProgress(pct),
+    });
+
+    if (res.ok) {
+      setMediaUrl(res.url);
+      setMediaKind(res.kind);
+    } else {
+      setNotice(res.message);
     }
+    setUploading(false);
+    setUploadProgress(0);
+  };
+
+  const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    await processReelFile(file);
+  };
+
+  const handleReelDrop = async (e: DragEvent<HTMLLabelElement>) => {
+    e.preventDefault();
+    setDragActive(false);
+    if (uploading) return;
+    const file = e.dataTransfer.files?.[0];
+    if (file) await processReelFile(file);
   };
 
   const publishReel = async () => {
@@ -492,11 +493,6 @@ export default function ReelsPage() {
                       muted={muted || !isActive}
                       playsInline
                       preload="metadata"
-                      onTimeUpdate={(e) => {
-                        if (e.currentTarget.currentTime >= 30) {
-                          e.currentTarget.currentTime = 0;
-                        }
-                      }}
                       onClick={(e) => {
                         const v = e.currentTarget;
                         if (v.paused) v.play().catch(() => {});
@@ -1001,20 +997,56 @@ export default function ReelsPage() {
               </button>
             </div>
           ) : (
-            <label className="flex h-48 cursor-pointer flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-white/25 bg-white/5 text-center hover:border-[var(--accent)]">
+            <label
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragActive(true);
+              }}
+              onDragLeave={() => setDragActive(false)}
+              onDrop={handleReelDrop}
+              className={`flex h-52 cursor-pointer flex-col items-center justify-center gap-3 rounded-2xl border border-dashed px-5 text-center transition ${
+                dragActive
+                  ? "border-[var(--accent)] bg-[var(--accent)]/12"
+                  : "border-white/25 bg-white/5 hover:border-[var(--accent)]"
+              }`}
+            >
               <Video className="h-9 w-9 text-neutral-300" />
-              <span className="text-xs text-neutral-300">
-                {uploading ? "Uploading..." : "MP4 / WebM / MOV up to 50 MB · JPG / PNG / WebP up to 10 MB"}
-              </span>
-              <span
-                className="flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-[#0b0c10]"
-                style={{ backgroundColor: "var(--accent)" }}
-              >
-                <Upload className="h-3.5 w-3.5" />
-                Select Video or Photo
-              </span>
+              {uploading ? (
+                <div className="w-full max-w-xs space-y-2">
+                  <p className="font-mono text-xs text-white">
+                    Uploading reel... {uploadProgress}%
+                  </p>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/15">
+                    <div
+                      className="h-full rounded-full transition-all duration-150"
+                      style={{
+                        width: `${uploadProgress}%`,
+                        backgroundColor: "var(--accent)",
+                      }}
+                    />
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <span className="text-xs text-neutral-300">
+                    Drag &amp; drop a video here, or select from computer
+                    <br />
+                    <span className="text-neutral-400">
+                      MP4 / MOV / WebM up to 200 MB · JPG / PNG / WebP up to 15 MB
+                    </span>
+                  </span>
+                  <span
+                    className="flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-[#0b0c10]"
+                    style={{ backgroundColor: "var(--accent)" }}
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    Select Video or Photo
+                  </span>
+                </>
+              )}
               <input
                 type="file"
+                disabled={uploading}
                 accept="video/*,image/jpeg,image/png,image/webp"
                 onChange={handleFileChange}
                 className="hidden"
@@ -1026,7 +1058,7 @@ export default function ReelsPage() {
             value={caption}
             onChange={(e) => setCaption(e.target.value)}
             maxLength={180}
-            placeholder="Write a caption for your reel..."
+            placeholder="Write a caption (optional)..."
             className="w-full rounded-xl border border-white/15 bg-black/45 px-3.5 py-2.5 text-sm text-white outline-none focus:border-[var(--accent)]"
           />
 

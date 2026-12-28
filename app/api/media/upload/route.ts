@@ -6,22 +6,34 @@ import { getSessionUser } from "@/services/database-auth/auth";
 import { UPLOAD_DIR } from "@/services/database-auth/local-db";
 import { checkRateLimit } from "@/services/database-auth/rate-limit";
 
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
-const MAX_AUDIO_BYTES = 20 * 1024 * 1024; // 20 MB
-const MAX_VIDEO_BYTES = 50 * 1024 * 1024; // 50 MB
+const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB
+const MAX_VIDEO_BYTES = 200 * 1024 * 1024; // 200 MB
 
-interface DetectedMedia {
-  ext: string;
-  kind: "image" | "video" | "audio";
-}
+type MagicByteResult =
+  | { allowed: true; ext: string; kind: "image" | "video" }
+  | { allowed: false; reason: "audio_copyright" | "unsupported" };
 
 /** Validates actual file magic-byte signatures rather than trusting spoofable client MIME headers. */
-function detectMediaMagicBytes(header: Uint8Array): DetectedMedia | null {
-  if (header.length < 12) return null;
+function detectMediaMagicBytes(header: Uint8Array): MagicByteResult {
+  if (header.length < 12) return { allowed: false, reason: "unsupported" };
+
+  // Explicitly reject audio containers (MP3, FLAC, WAV, M4A, Ogg Audio) for copyright compliance
+  if (
+    // MP3: "ID3" or MPEG audio frame sync
+    (header[0] === 0x49 && header[1] === 0x44 && header[2] === 0x33) ||
+    (header[0] === 0xff && (header[1] & 0xe0) === 0xe0) ||
+    // FLAC: "fLaC"
+    (header[0] === 0x66 &&
+      header[1] === 0x4c &&
+      header[2] === 0x61 &&
+      header[3] === 0x43)
+  ) {
+    return { allowed: false, reason: "audio_copyright" };
+  }
 
   // JPEG: FF D8 FF
   if (header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) {
-    return { ext: "jpg", kind: "image" };
+    return { allowed: true, ext: "jpg", kind: "image" };
   }
 
   // PNG: 89 50 4E 47 0D 0A 1A 0A
@@ -35,10 +47,10 @@ function detectMediaMagicBytes(header: Uint8Array): DetectedMedia | null {
     header[6] === 0x1a &&
     header[7] === 0x0a
   ) {
-    return { ext: "png", kind: "image" };
+    return { allowed: true, ext: "png", kind: "image" };
   }
 
-  // RIFF container: WEBP or AVI
+  // RIFF container: WEBP, AVI, or WAVE (reject WAVE audio)
   if (
     header[0] === 0x52 &&
     header[1] === 0x49 &&
@@ -46,17 +58,9 @@ function detectMediaMagicBytes(header: Uint8Array): DetectedMedia | null {
     header[3] === 0x46
   ) {
     const fourCC = String.fromCharCode(header[8], header[9], header[10], header[11]);
-    if (fourCC === "WEBP") return { ext: "webp", kind: "image" };
-    if (fourCC === "AVI ") return { ext: "avi", kind: "video" };
-    if (fourCC === "WAVE") return { ext: "wav", kind: "audio" };
-  }
-
-  // MP3: "ID3" tag or MPEG audio frame sync (FF FB / FF F3 / FF F2 / FF FA)
-  if (
-    (header[0] === 0x49 && header[1] === 0x44 && header[2] === 0x33) ||
-    (header[0] === 0xff && (header[1] & 0xe0) === 0xe0)
-  ) {
-    return { ext: "mp3", kind: "audio" };
+    if (fourCC === "WAVE") return { allowed: false, reason: "audio_copyright" };
+    if (fourCC === "WEBP") return { allowed: true, ext: "webp", kind: "image" };
+    if (fourCC === "AVI ") return { allowed: true, ext: "avi", kind: "video" };
   }
 
   // EBML container: WebM / Matroska (1A 45 DF A3)
@@ -67,43 +71,219 @@ function detectMediaMagicBytes(header: Uint8Array): DetectedMedia | null {
     header[3] === 0xa3
   ) {
     const ascii = Buffer.from(header).toString("latin1").toLowerCase();
-    return { ext: ascii.includes("webm") ? "webm" : "mkv", kind: "video" };
+    return {
+      allowed: true,
+      ext: ascii.includes("webm") ? "webm" : "mkv",
+      kind: "video",
+    };
   }
 
-  // Ogg container: "OggS"
+  // Ogg container: "OggS" (allow Theora video; reject Vorbis/Opus audio-only)
   if (
     header[0] === 0x4f &&
     header[1] === 0x67 &&
     header[2] === 0x67 &&
     header[3] === 0x53
   ) {
-    return { ext: "ogv", kind: "video" };
+    const ascii = Buffer.from(header).toString("latin1");
+    if (
+      (ascii.includes("vorbis") || ascii.includes("OpusHead")) &&
+      !ascii.includes("theora")
+    ) {
+      return { allowed: false, reason: "audio_copyright" };
+    }
+    return { allowed: true, ext: "ogv", kind: "video" };
   }
 
-  // ISO BMFF container ("ftyp" at bytes 4..7): MP4, MOV, M4V, HEIC
-  if (
-    header[4] === 0x66 &&
-    header[5] === 0x74 &&
-    header[6] === 0x79 &&
-    header[7] === 0x70
-  ) {
+  // ISO BMFF / QuickTime atom at bytes 4..7
+  const atom = String.fromCharCode(header[4], header[5], header[6], header[7]);
+  if (atom === "ftyp") {
     const brand = String.fromCharCode(header[8], header[9], header[10], header[11]).toLowerCase();
+    if (brand === "m4a " || brand === "m4b ") {
+      return { allowed: false, reason: "audio_copyright" };
+    }
     if (["heic", "heix", "hevc", "mif1", "msf1"].includes(brand)) {
-      return { ext: "heic", kind: "image" };
+      return { allowed: true, ext: "heic", kind: "image" };
     }
     if (brand === "qt  ") {
-      return { ext: "mov", kind: "video" };
-    }
-    if (brand === "m4a ") {
-      return { ext: "m4a", kind: "audio" };
+      return { allowed: true, ext: "mov", kind: "video" };
     }
     if (brand.startsWith("m4v")) {
-      return { ext: "m4v", kind: "video" };
+      return { allowed: true, ext: "m4v", kind: "video" };
     }
-    return { ext: "mp4", kind: "video" };
+    return { allowed: true, ext: "mp4", kind: "video" };
   }
 
-  return null;
+  // Classic QuickTime .mov files without leading ftyp box
+  if (["moov", "mdat", "wide", "free", "skip", "pnot"].includes(atom)) {
+    return { allowed: true, ext: "mov", kind: "video" };
+  }
+
+  return { allowed: false, reason: "unsupported" };
+}
+
+async function streamVerifiedUploadToDisk(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  declaredSize?: number
+): Promise<NextResponse> {
+  if (declaredSize !== undefined && declaredSize > MAX_VIDEO_BYTES) {
+    await reader.cancel().catch(() => {});
+    return NextResponse.json(
+      { ok: false, message: "File exceeds the 200 MB upload limit." },
+      { status: 413 }
+    );
+  }
+
+  let headerBuf = Buffer.alloc(0);
+  const initialChunks: Buffer[] = [];
+  while (headerBuf.length < 64) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value || value.byteLength === 0) continue;
+    const chunk = Buffer.from(value);
+    initialChunks.push(chunk);
+    headerBuf = Buffer.concat([headerBuf, chunk]);
+  }
+
+  if (headerBuf.length === 0) {
+    await reader.cancel().catch(() => {});
+    return NextResponse.json(
+      { ok: false, message: "No valid file provided." },
+      { status: 400 }
+    );
+  }
+
+  const detected = detectMediaMagicBytes(headerBuf);
+  if (!detected.allowed) {
+    await reader.cancel().catch(() => {});
+    if (detected.reason === "audio_copyright") {
+      return NextResponse.json(
+        {
+          ok: false,
+          message:
+            "Desktop audio uploads are disabled for copyright protection. Please attach an official Spotify link instead.",
+        },
+        { status: 400 }
+      );
+    }
+    return NextResponse.json(
+      {
+        ok: false,
+        message:
+          "Unsupported or invalid media file. Choose a valid JPG, PNG, WebP photo or MP4, MOV, WebM video.",
+      },
+      { status: 400 }
+    );
+  }
+
+  const maxBytes = detected.kind === "video" ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
+  if (declaredSize !== undefined && declaredSize > maxBytes) {
+    await reader.cancel().catch(() => {});
+    return NextResponse.json(
+      {
+        ok: false,
+        message:
+          detected.kind === "video"
+            ? "Videos must be 200 MB or smaller."
+            : "Photos must be 15 MB or smaller.",
+      },
+      { status: 413 }
+    );
+  }
+
+  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+  const filename = `${crypto.randomUUID()}.${detected.ext}`;
+  const destPath = path.join(UPLOAD_DIR, filename);
+  const out = fs.createWriteStream(destPath);
+  let written = 0;
+
+  const cleanupPartial = async () => {
+    out.destroy();
+    await reader.cancel().catch(() => {});
+    try {
+      if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+    } catch {
+      // Ignore unlink error
+    }
+  };
+
+  const writeChunk = (buf: Buffer) =>
+    new Promise<void>((resolve, reject) => {
+      if (!out.write(buf)) {
+        const onDrain = () => {
+          out.off("error", onErr);
+          resolve();
+        };
+        const onErr = (err: Error) => {
+          out.off("drain", onDrain);
+          reject(err);
+        };
+        out.once("drain", onDrain);
+        out.once("error", onErr);
+      } else {
+        resolve();
+      }
+    });
+
+  try {
+    for (const c of initialChunks) {
+      written += c.length;
+      if (written > maxBytes) {
+        await cleanupPartial();
+        return NextResponse.json(
+          {
+            ok: false,
+            message:
+              detected.kind === "video"
+                ? "Videos must be 200 MB or smaller."
+                : "Photos must be 15 MB or smaller.",
+          },
+          { status: 413 }
+        );
+      }
+      await writeChunk(c);
+    }
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const chunk = Buffer.from(value);
+      written += chunk.length;
+      if (written > maxBytes) {
+        await cleanupPartial();
+        return NextResponse.json(
+          {
+            ok: false,
+            message:
+              detected.kind === "video"
+                ? "Videos must be 200 MB or smaller."
+                : "Photos must be 15 MB or smaller.",
+          },
+          { status: 413 }
+        );
+      }
+      await writeChunk(chunk);
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      out.once("error", reject);
+      out.end(() => resolve());
+    });
+
+    return NextResponse.json({
+      ok: true,
+      url: `/api/media/${filename}`,
+      kind: detected.kind,
+      bytes: written,
+    });
+  } catch {
+    await cleanupPartial();
+    return NextResponse.json(
+      { ok: false, message: "Upload stream interrupted. Please try again." },
+      { status: 500 }
+    );
+  }
 }
 
 export async function POST(request: Request) {
@@ -115,7 +295,7 @@ export async function POST(request: Request) {
     );
   }
 
-  const rl = checkRateLimit(request, "upload", 30, 5 * 60 * 1000, session.id);
+  const rl = checkRateLimit(request, "upload", 40, 5 * 60 * 1000, session.id);
   if (!rl.allowed) {
     return NextResponse.json(
       { ok: false, message: `Too many uploads. Please wait ${rl.retryAfterSec}s.` },
@@ -123,130 +303,41 @@ export async function POST(request: Request) {
     );
   }
 
-  let destPath: string | null = null;
-
   try {
-    const formData = await request.formData();
-    const file = formData.get("file");
-    if (!(file instanceof File) || file.size === 0) {
-      return NextResponse.json({ ok: false, message: "No valid file provided." }, { status: 400 });
-    }
+    const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
 
-    if (file.size > MAX_VIDEO_BYTES) {
-      return NextResponse.json(
-        { ok: false, message: "File exceeds the 50 MB upload limit." },
-        { status: 413 }
+    // Fast path: Direct raw binary streaming up to 200 MB (zero multipart RAM buffering)
+    if (!contentType.startsWith("multipart/form-data")) {
+      if (!request.body) {
+        return NextResponse.json(
+          { ok: false, message: "No media stream received." },
+          { status: 400 }
+        );
+      }
+      const rawLen = request.headers.get("content-length");
+      const declaredSize =
+        rawLen && /^\d+$/.test(rawLen) ? Number(rawLen) : undefined;
+      return await streamVerifiedUploadToDisk(
+        request.body.getReader(),
+        declaredSize
       );
     }
 
-    const webStream = file.stream();
-    const reader = webStream.getReader();
-
-    // Buffer initial header bytes to verify true file signature
-    let headerBuf = Buffer.alloc(0);
-    const initialChunks: Buffer[] = [];
-    while (headerBuf.length < 64) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const chunk = Buffer.from(value);
-      initialChunks.push(chunk);
-      headerBuf = Buffer.concat([headerBuf, chunk]);
-    }
-
-    const detected = detectMediaMagicBytes(headerBuf);
-    if (!detected) {
-      await reader.cancel().catch(() => {});
+    // Fallback path: Standard multipart/form-data upload
+    const formData = await request.formData();
+    const file = formData.get("file");
+    if (!(file instanceof File) || file.size === 0) {
       return NextResponse.json(
-        {
-          ok: false,
-          message: "Unsupported or invalid media file. Choose a valid JPG, PNG, WebP, or video.",
-        },
+        { ok: false, message: "No valid file provided." },
         { status: 400 }
       );
     }
 
-    const maxBytes =
-      detected.kind === "video"
-        ? MAX_VIDEO_BYTES
-        : detected.kind === "audio"
-        ? MAX_AUDIO_BYTES
-        : MAX_IMAGE_BYTES;
-    if (file.size > maxBytes) {
-      await reader.cancel().catch(() => {});
-      return NextResponse.json(
-        {
-          ok: false,
-          message:
-            detected.kind === "video"
-              ? "Videos must be 50 MB or smaller."
-              : detected.kind === "audio"
-              ? "Audio files must be 20 MB or smaller."
-              : "Photos must be 10 MB or smaller.",
-        },
-        { status: 413 }
-      );
-    }
-
-    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-    const filename = `${crypto.randomUUID()}.${detected.ext}`;
-    destPath = path.join(UPLOAD_DIR, filename);
-
-    const out = fs.createWriteStream(destPath);
-    let written = 0;
-
-    const writeChunk = (buf: Buffer) =>
-      new Promise<void>((resolve, reject) => {
-        if (!out.write(buf)) {
-          out.once("drain", resolve);
-          out.once("error", reject);
-        } else {
-          resolve();
-        }
-      });
-
-    for (const c of initialChunks) {
-      written += c.length;
-      if (written > maxBytes) {
-        out.destroy();
-        await reader.cancel().catch(() => {});
-        if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
-        return NextResponse.json({ ok: false, message: "File size limit exceeded." }, { status: 413 });
-      }
-      await writeChunk(c);
-    }
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const chunk = Buffer.from(value);
-      written += chunk.length;
-      if (written > maxBytes) {
-        out.destroy();
-        await reader.cancel().catch(() => {});
-        if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
-        return NextResponse.json({ ok: false, message: "File size limit exceeded." }, { status: 413 });
-      }
-      await writeChunk(chunk);
-    }
-
-    await new Promise<void>((resolve, reject) => {
-      out.end(() => resolve());
-      out.once("error", reject);
-    });
-
-    return NextResponse.json({
-      ok: true,
-      url: `/api/media/${filename}`,
-      kind: detected.kind,
-    });
+    return await streamVerifiedUploadToDisk(file.stream().getReader(), file.size);
   } catch {
-    if (destPath && fs.existsSync(destPath)) {
-      try {
-        fs.unlinkSync(destPath);
-      } catch {
-        // Ignore cleanup failure
-      }
-    }
-    return NextResponse.json({ ok: false, message: "Upload failed." }, { status: 500 });
+    return NextResponse.json(
+      { ok: false, message: "Upload failed. Ensure the file is under 200 MB." },
+      { status: 500 }
+    );
   }
 }

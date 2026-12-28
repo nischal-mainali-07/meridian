@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type ChangeEvent } from "react";
+import { useEffect, useState, type ChangeEvent, type DragEvent } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -22,6 +22,7 @@ import {
 import { useMoodTheme } from "@/shared/context/ThemeContext";
 import { useMusicPlayer } from "@/shared/context/MusicContext";
 import { Modal } from "@/shared/components/Modal";
+import { uploadClientMedia } from "@/shared/utils/uploadMedia";
 
 interface AppShellProps {
   title?: string;
@@ -76,6 +77,8 @@ export function AppShell({
   const [createAlbum, setCreateAlbum] = useState("Highlights");
   const [userAlbums, setUserAlbums] = useState<string[]>(["Highlights"]);
   const [createNotice, setCreateNotice] = useState<string | null>(null);
+  const [createUploading, setCreateUploading] = useState(false);
+  const [createProgress, setCreateProgress] = useState(0);
 
   const isMessages = pathname === "/messaging-community";
 
@@ -152,30 +155,40 @@ export function AppShell({
     router.refresh();
   };
 
+  const processCreateFile = async (file: File) => {
+    setCreateNotice(null);
+    setCreateUploading(true);
+    setCreateProgress(1);
+    const res = await uploadClientMedia(file, {
+      allowedKinds: ["image"],
+      onProgress: (pct) => setCreateProgress(pct),
+    });
+    if (res.ok) {
+      setCreateImg(res.url);
+    } else {
+      setCreateNotice(res.message);
+    }
+    setCreateUploading(false);
+    setCreateProgress(0);
+  };
+
   const handleCreateFile = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    if (file.size > 10 * 1024 * 1024) {
-      setCreateNotice("Photos must be 10 MB or smaller.");
-      e.target.value = "";
-      return;
-    }
-    setCreateNotice(null);
-    const form = new FormData();
-    form.append("file", file);
-    const res = await fetch("/api/media/upload", { method: "POST", body: form });
-    const data = (await res.json()) as { ok: boolean; url?: string; message?: string };
-    if (data.ok && data.url) {
-      setCreateImg(data.url);
-    } else {
-      setCreateNotice(data.message ?? "Upload failed.");
-    }
     e.target.value = "";
+    if (!file) return;
+    await processCreateFile(file);
+  };
+
+  const handleCreateDrop = async (e: DragEvent<HTMLLabelElement>) => {
+    e.preventDefault();
+    if (createUploading) return;
+    const file = e.dataTransfer.files?.[0];
+    if (file) await processCreateFile(file);
   };
 
   const handlePublishPost = async () => {
-    if (!createImg || !createCaption.trim()) {
-      setCreateNotice("Add a photo and caption first.");
+    if (!createImg) {
+      setCreateNotice("Upload a photo first.");
       return;
     }
     const res = await fetch("/api/feed", {
@@ -186,7 +199,7 @@ export function AppShell({
         imageUrl: createImg,
         caption: createCaption,
         album: createAlbum,
-        location: createLocation || "Archive",
+        location: createLocation,
       }),
     });
     if (res.ok) {
@@ -486,10 +499,16 @@ export function AppShell({
               </button>
             </div>
           ) : (
-            <label className="flex h-56 cursor-pointer flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-white/25 bg-white/5 text-center transition hover:border-[var(--accent)]">
+            <label
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={handleCreateDrop}
+              className="flex h-56 cursor-pointer flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-white/25 bg-white/5 text-center transition hover:border-[var(--accent)]"
+            >
               <ImagePlus className="h-10 w-10 text-neutral-300" />
               <span className="text-sm font-medium text-white">
-                Drag photos here or select from computer
+                {createUploading
+                  ? `Uploading photo... ${createProgress}%`
+                  : "Drag photos here or select from computer (up to 15 MB)"}
               </span>
               <span
                 className="flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-[#0b0c10]"
@@ -500,6 +519,7 @@ export function AppShell({
               </span>
               <input
                 type="file"
+                disabled={createUploading}
                 accept="image/jpeg,image/png,image/webp"
                 onChange={handleCreateFile}
                 className="hidden"
@@ -511,7 +531,7 @@ export function AppShell({
             rows={2}
             value={createCaption}
             onChange={(e) => setCreateCaption(e.target.value)}
-            placeholder="Write a caption..."
+            placeholder="Write a caption (optional)..."
             className="w-full rounded-xl border border-white/10 bg-black/45 px-3.5 py-2.5 text-sm text-white outline-none focus:border-[var(--accent)]"
           />
 
@@ -519,7 +539,7 @@ export function AppShell({
             <input
               value={createLocation}
               onChange={(e) => setCreateLocation(e.target.value)}
-              placeholder="Location"
+              placeholder="Location (optional)"
               className="rounded-xl border border-white/10 bg-black/45 px-3 py-2.5 text-sm text-white outline-none"
             />
             <select
@@ -536,8 +556,9 @@ export function AppShell({
           </div>
           <button
             type="button"
+            disabled={createUploading || !createImg}
             onClick={handlePublishPost}
-            className="w-full rounded-full py-2.5 text-sm font-semibold text-[#0b0c10]"
+            className="w-full rounded-full py-2.5 text-sm font-semibold text-[#0b0c10] disabled:opacity-45"
             style={{ backgroundColor: "var(--accent)" }}
           >
             Share Post

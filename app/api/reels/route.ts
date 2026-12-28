@@ -383,7 +383,7 @@ export async function POST(request: Request) {
           { status: 400 }
         );
       }
-      const dur = Math.min(30, Math.max(1, Math.round(Number(body.durationSec) || 15)));
+      const dur = Math.min(180, Math.max(1, Math.round(Number(body.durationSec) || 15)));
       const id = `rl-${crypto.randomUUID()}`;
       db.prepare(
         `INSERT INTO reels (id, owner_id, author_handle, author_avatar, media_url, media_kind, caption, location, duration_sec, created_at)

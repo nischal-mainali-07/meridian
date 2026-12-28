@@ -57,13 +57,18 @@ export async function POST(request: Request) {
         "password_reset"
       );
 
+      if (!challenge.ok) {
+        return NextResponse.json(
+          { ok: false, message: challenge.error },
+          { status: 503 }
+        );
+      }
+
       return NextResponse.json({
         ok: true,
         challengeId: challenge.challengeId,
         maskedEmail: challenge.maskedEmail,
         handle: user.handle,
-        deliveredByEmail: challenge.deliveredByEmail,
-        previewCode: challenge.previewCode,
       });
     }
 

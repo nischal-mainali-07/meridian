@@ -130,6 +130,14 @@ export async function POST(request: Request) {
       "signup_verify"
     );
 
+    if (!challenge.ok) {
+      db.prepare("DELETE FROM users WHERE id = ?").run(userId);
+      return NextResponse.json(
+        { ok: false, message: challenge.error },
+        { status: 503 }
+      );
+    }
+
     return NextResponse.json({
       ok: true,
       requiresVerification: true,
@@ -137,8 +145,6 @@ export async function POST(request: Request) {
       challengeId: challenge.challengeId,
       maskedEmail: challenge.maskedEmail,
       handle,
-      deliveredByEmail: challenge.deliveredByEmail,
-      previewCode: challenge.previewCode,
     });
   } catch {
     return NextResponse.json(

@@ -418,13 +418,13 @@ export async function POST(request: Request) {
 
     if (body.action === "create") {
       const imageUrl = sanitizeImageUrl(body.imageUrl ?? "");
-      const caption = sanitizeText(body.caption ?? "", 300);
-      if (!imageUrl || !caption) {
+      if (!imageUrl) {
         return NextResponse.json(
-          { ok: false, message: "Image and caption required." },
+          { ok: false, message: "Photo required." },
           { status: 400 }
         );
       }
+      const caption = sanitizeText(body.caption ?? "", 300);
 
       const topCard = db
         .prepare("SELECT accent_color FROM postcards WHERE owner_id = ? ORDER BY position ASC LIMIT 1")
@@ -440,8 +440,8 @@ export async function POST(request: Request) {
         session.name,
         session.handle,
         session.avatarUrl,
-        sanitizeText(body.album ?? "General", 24),
-        sanitizeText(body.location ?? "Archive", 28),
+        sanitizeText(body.album ?? "Highlights", 24) || "Highlights",
+        sanitizeText(body.location ?? "", 28),
         imageUrl,
         caption,
         topCard?.accent_color ?? "#eb6a52",

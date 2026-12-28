@@ -58,13 +58,17 @@ export async function POST(request: Request) {
       }
 
       const fresh = await issueVerificationChallenge(db, user.id, user.email, purpose);
+      if (!fresh.ok) {
+        return NextResponse.json(
+          { ok: false, message: fresh.error },
+          { status: 503 }
+        );
+      }
       return NextResponse.json({
         ok: true,
         challengeId: fresh.challengeId,
         maskedEmail: fresh.maskedEmail,
-        deliveredByEmail: fresh.deliveredByEmail,
-        previewCode: fresh.previewCode,
-        message: "A fresh 6-digit verification code was sent.",
+        message: "A fresh 6-digit verification code was sent to your email.",
       });
     }
 

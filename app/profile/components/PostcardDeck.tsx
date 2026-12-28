@@ -50,8 +50,8 @@ export const PostcardDeck = memo(function PostcardDeck({
               onClick={isFront ? next : () => onChangeIndex(index)}
               aria-label={
                 isFront
-                  ? `${card.title} — click to flip to next postcard`
-                  : `Bring ${card.title} postcard to front`
+                  ? `${card.title || "Postcard"} — click to flip to next postcard`
+                  : `Bring ${card.title || "postcard"} to front`
               }
               style={{
                 transform: `translate3d(${translateX}px, ${translateY}px, 0) rotate(${rotate}deg) scale(${scale})`,
@@ -61,7 +61,7 @@ export const PostcardDeck = memo(function PostcardDeck({
             >
               <img
                 src={card.imageUrl}
-                alt={card.title}
+                alt={card.title || "Postcard"}
                 draggable={false}
                 decoding="async"
                 className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
@@ -105,15 +105,19 @@ export const PostcardDeck = memo(function PostcardDeck({
               {/* Bottom caption */}
               <div className="absolute bottom-5 left-5 right-5 flex items-end justify-between gap-3">
                 <div>
-                  <p
-                    className="font-mono text-[10px] uppercase tracking-[0.2em]"
-                    style={{ color: card.accentColor }}
-                  >
-                    {card.location}
-                  </p>
-                  <h2 className="font-serif text-3xl text-white">
-                    {card.title}
-                  </h2>
+                  {card.location && (
+                    <p
+                      className="font-mono text-[10px] uppercase tracking-[0.2em]"
+                      style={{ color: card.accentColor }}
+                    >
+                      {card.location}
+                    </p>
+                  )}
+                  {card.title && (
+                    <h2 className="font-serif text-3xl text-white">
+                      {card.title}
+                    </h2>
+                  )}
                 </div>
                 {isFront && viewMode === "visitor" && (
                   <span className="rounded-full border border-white/20 bg-black/70 px-2.5 py-1 font-mono text-[9px] uppercase tracking-widest text-neutral-200">

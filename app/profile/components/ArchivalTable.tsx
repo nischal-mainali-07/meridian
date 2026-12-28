@@ -380,7 +380,7 @@ export const ArchivalTable = memo(function ArchivalTable({
                   <div className="relative aspect-square overflow-hidden rounded-lg bg-neutral-900">
                     <img
                       src={photo.imageUrl}
-                      alt={photo.title}
+                      alt={photo.title || `${ownerHandle} photo`}
                       draggable={false}
                       loading="lazy"
                       decoding="async"
@@ -410,7 +410,7 @@ export const ArchivalTable = memo(function ArchivalTable({
                         <button
                           type="button"
                           onClick={() => onEditPhoto(photo)}
-                          aria-label={`Edit or replace ${photo.title}`}
+                          aria-label={`Edit or replace ${photo.title || "photo"}`}
                           title="Replace image, edit title, or move album"
                           className={`flex h-6 w-6 items-center justify-center rounded-full bg-black/80 text-white transition hover:text-[var(--accent)] ${
                             activeEditMode ? "flex ring-1 ring-[var(--accent)]" : "hidden group-hover:flex"
@@ -440,7 +440,7 @@ export const ArchivalTable = memo(function ArchivalTable({
                         <button
                           type="button"
                           onClick={() => onDeletePhoto(photo.id)}
-                          aria-label={`Delete ${photo.title}`}
+                          aria-label={`Delete ${photo.title || "photo"}`}
                           className={`h-6 w-6 items-center justify-center rounded-full bg-black/80 text-neutral-300 transition hover:text-red-400 ${
                             activeEditMode ? "flex" : "hidden group-hover:flex"
                           }`}
@@ -461,14 +461,16 @@ export const ArchivalTable = memo(function ArchivalTable({
                     )}
                   </div>
 
-                  {/* Compact Metadata */}
+                  {/* Compact Metadata (Title & Location render only when provided) */}
                   <div className="mt-1.5 px-0.5 pb-0.5">
-                    <p className="truncate font-serif text-sm leading-tight text-white">
-                      {photo.title}
-                    </p>
+                    {photo.title && (
+                      <p className="truncate font-serif text-sm leading-tight text-white">
+                        {photo.title}
+                      </p>
+                    )}
                     <div className="mt-0.5 flex items-center justify-between gap-1">
                       <span className="truncate font-mono text-[8px] uppercase tracking-[0.12em] text-neutral-400">
-                        {photo.location || "Archive"}
+                        {photo.location}
                       </span>
                       <span className="shrink-0 truncate font-mono text-[8px] uppercase tracking-wider text-[var(--accent)]">
                         {albumName}

@@ -56,7 +56,6 @@ interface ActiveNote {
   trackArtist?: string | null;
   spotifyId?: string | null;
   embedKind?: TrackEmbedKind;
-  audioUrl?: string | null;
   handle: string;
   name: string;
   avatarUrl: string;
@@ -464,7 +463,7 @@ export function MessagingClient({ initialChannelId }: { initialChannelId?: strin
                     key={n.id}
                     className="relative flex shrink-0 flex-col items-center gap-1"
                   >
-                    {n.trackTitle && (n.spotifyId || n.audioUrl) ? (
+                    {n.trackTitle && n.spotifyId ? (
                       <button
                         type="button"
                         onClick={() =>
@@ -475,7 +474,6 @@ export function MessagingClient({ initialChannelId }: { initialChannelId?: strin
                               artist: n.trackArtist || n.handle,
                               spotifyId: n.spotifyId ?? undefined,
                               embedKind: n.embedKind ?? "track",
-                              audioUrl: n.audioUrl ?? undefined,
                             },
                             undefined,
                             n.handle

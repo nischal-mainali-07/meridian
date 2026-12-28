@@ -39,7 +39,6 @@ export default function LoginPage() {
   const [verifyPurpose, setVerifyPurpose] = useState<"signup_verify" | "login_2fa">("signup_verify");
   const [maskedEmail, setMaskedEmail] = useState("");
   const [targetHandle, setTargetHandle] = useState("");
-  const [previewCode, setPreviewCode] = useState<string | null>(null);
   const [otpCode, setOtpCode] = useState("");
 
   const [recoveryIdentifier, setRecoveryIdentifier] = useState("");
@@ -129,7 +128,6 @@ export default function LoginPage() {
         challengeId?: string;
         maskedEmail?: string;
         handle?: string;
-        previewCode?: string;
       };
 
       if (!data.ok) {
@@ -144,7 +142,6 @@ export default function LoginPage() {
         setVerifyPurpose(data.purpose ?? "signup_verify");
         setMaskedEmail(data.maskedEmail ?? email);
         setTargetHandle(data.handle ?? "");
-        setPreviewCode(data.previewCode ?? null);
         setOtpCode("");
         setView("verify");
       } else {
@@ -204,14 +201,12 @@ export default function LoginPage() {
       const data = (await res.json()) as {
         ok: boolean;
         challengeId?: string;
-        previewCode?: string;
         message?: string;
       };
       if (data.ok && data.challengeId) {
         setChallengeId(data.challengeId);
-        setPreviewCode(data.previewCode ?? null);
         setOtpCode("");
-        setInfoMsg(data.message ?? "Sent a fresh 6-digit code.");
+        setInfoMsg(data.message ?? "Sent a fresh 6-digit code to your email.");
       } else {
         setError(data.message ?? "Could not resend code.");
       }
@@ -241,7 +236,6 @@ export default function LoginPage() {
         challengeId?: string;
         maskedEmail?: string;
         handle?: string;
-        previewCode?: string;
         message?: string;
       };
       if (!data.ok || !data.challengeId) {
@@ -250,7 +244,6 @@ export default function LoginPage() {
         setChallengeId(data.challengeId);
         setMaskedEmail(data.maskedEmail ?? recoveryIdentifier);
         setTargetHandle(data.handle ?? "");
-        setPreviewCode(data.previewCode ?? null);
         setOtpCode("");
         setNewPassword("");
         setConfirmPassword("");
@@ -624,28 +617,13 @@ export default function LoginPage() {
                 </p>
               </div>
 
-              {previewCode && (
-                <button
-                  type="button"
-                  onClick={() => setOtpCode(previewCode)}
-                  className="flex w-full items-center justify-between rounded-2xl border border-emerald-400/35 bg-emerald-500/12 px-4 py-2.5 text-left transition hover:bg-emerald-500/20"
-                >
-                  <div className="flex items-center gap-2.5">
-                    <MailCheck className="h-4 w-4 shrink-0 text-emerald-300" />
-                    <div>
-                      <p className="font-mono text-[10px] uppercase tracking-wider text-emerald-200">
-                        Demo Inbox Code (Click to autofill)
-                      </p>
-                      <p className="font-mono text-lg font-bold tracking-[0.25em] text-white">
-                        {previewCode}
-                      </p>
-                    </div>
-                  </div>
-                  <span className="rounded-full bg-emerald-400/20 px-2.5 py-1 font-mono text-[10px] text-emerald-200">
-                    Use code
-                  </span>
-                </button>
-              )}
+              <div className="flex items-start gap-2.5 rounded-2xl border border-white/12 bg-white/[0.04] px-4 py-3 text-xs text-neutral-300">
+                <MailCheck className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent)]" />
+                <p className="leading-relaxed">
+                  Check your email inbox (and Spam folder) for the 6-digit code sent to{" "}
+                  <strong className="text-white">{maskedEmail}</strong>.
+                </p>
+              </div>
 
               <label className="block text-xs text-neutral-300">
                 6-digit verification code
@@ -764,28 +742,13 @@ export default function LoginPage() {
                 </p>
               </div>
 
-              {previewCode && (
-                <button
-                  type="button"
-                  onClick={() => setOtpCode(previewCode)}
-                  className="flex w-full items-center justify-between rounded-2xl border border-emerald-400/35 bg-emerald-500/12 px-4 py-2 text-left transition hover:bg-emerald-500/20"
-                >
-                  <div className="flex items-center gap-2.5">
-                    <MailCheck className="h-4 w-4 shrink-0 text-emerald-300" />
-                    <div>
-                      <p className="font-mono text-[10px] uppercase tracking-wider text-emerald-200">
-                        Demo Inbox Recovery Code (Click to autofill)
-                      </p>
-                      <p className="font-mono text-base font-bold tracking-[0.25em] text-white">
-                        {previewCode}
-                      </p>
-                    </div>
-                  </div>
-                  <span className="rounded-full bg-emerald-400/20 px-2.5 py-1 font-mono text-[10px] text-emerald-200">
-                    Use
-                  </span>
-                </button>
-              )}
+              <div className="flex items-start gap-2.5 rounded-2xl border border-white/12 bg-white/[0.04] px-4 py-2.5 text-xs text-neutral-300">
+                <MailCheck className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent)]" />
+                <p className="leading-relaxed">
+                  Enter the 6-digit recovery code sent to{" "}
+                  <strong className="text-white">{maskedEmail}</strong>.
+                </p>
+              </div>
 
               <label className="block text-xs text-neutral-300">
                 6-digit recovery code

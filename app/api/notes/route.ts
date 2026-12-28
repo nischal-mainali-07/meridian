@@ -15,7 +15,7 @@ export async function GET() {
     .prepare(
       `SELECT n.id, n.text, n.track_title AS trackTitle, n.track_artist AS trackArtist,
               n.spotify_id AS spotifyId, COALESCE(n.embed_kind, 'track') AS embedKind,
-              n.audio_url AS audioUrl, n.expires_at AS expiresAt,
+              n.expires_at AS expiresAt,
               u.id AS userId, u.name, u.handle, u.avatar_url AS avatarUrl
        FROM notes n
        JOIN users u ON u.id = n.owner_id

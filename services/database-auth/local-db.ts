@@ -682,7 +682,9 @@ function seedInitialDemoDataOnce(db: DatabaseSync) {
       )
     );
 
-    db.prepare(`INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)`).run(ownerId);
+    db.prepare(
+      `INSERT OR IGNORE INTO user_settings (user_id, two_factor_otp) VALUES (?, 0)`
+    ).run(ownerId);
 
     const insFeed = db.prepare(
       `INSERT INTO feed_posts (id, author_id, author_name, author_handle, author_avatar, album, location, image_url, caption, likes, accent_color, created_at)
@@ -998,8 +1000,16 @@ function ensureCommunityUsers(db: DatabaseSync) {
       `INSERT OR IGNORE INTO notes (id, owner_id, text, track_title, track_artist, created_at, expires_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`
     ).run(`nt-${u.id}`, u.id, u.note.text, u.note.track, u.note.artist, now, now + 24 * 60 * 60 * 1000);
-    db.prepare(`INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)`).run(u.id);
+    db.prepare(
+      `INSERT OR IGNORE INTO user_settings (user_id, two_factor_otp) VALUES (?, 0)`
+    ).run(u.id);
   }
+
+  // Fictional @meridian.app demo accounts cannot receive external SMTP mail
+  db.prepare(
+    `UPDATE user_settings SET two_factor_otp = 0
+     WHERE user_id IN ('user-julian', 'user-elena', 'user-sora')`
+  ).run();
 
   const followCount = (db.prepare("SELECT COUNT(*) as c FROM follows").get() as { c: number }).c;
   if (followCount === 0) {

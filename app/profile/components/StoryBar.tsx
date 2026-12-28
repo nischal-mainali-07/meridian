@@ -81,7 +81,7 @@ export const StoryBar = memo(function StoryBar({
                   ) : (
                     <img
                       src={hl.imageUrl}
-                      alt={hl.label}
+                      alt={hl.label || "Story highlight"}
                       draggable={false}
                       loading="lazy"
                       decoding="async"
@@ -89,16 +89,18 @@ export const StoryBar = memo(function StoryBar({
                     />
                   )}
                 </span>
-                <span className="max-w-[72px] truncate text-xs text-neutral-300 group-hover:text-white">
-                  {hl.label}
-                </span>
+                {hl.label && (
+                  <span className="max-w-[72px] truncate text-xs text-neutral-300 group-hover:text-white">
+                    {hl.label}
+                  </span>
+                )}
               </button>
 
               {viewMode === "owner" && (
                 <button
                   type="button"
                   onClick={() => onDeleteHighlight(hl.id)}
-                  aria-label={`Remove ${hl.label} highlight`}
+                  aria-label={`Remove ${hl.label || "story"} highlight`}
                   className="absolute -right-1 -top-1 hidden h-5 w-5 items-center justify-center rounded-full bg-black/85 text-neutral-300 transition hover:text-red-400 group-hover:flex"
                 >
                   <X className="h-3 w-3" />

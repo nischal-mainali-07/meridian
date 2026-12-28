@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type DragEvent } from "react";
 import Link from "next/link";
 import {
   Bookmark,
@@ -23,6 +23,7 @@ import {
 import { AppShell } from "@/shared/components/AppShell";
 import { Modal } from "@/shared/components/Modal";
 import { formatTimeLeft } from "@/shared/utils/security";
+import { uploadClientMedia } from "@/shared/utils/uploadMedia";
 
 interface FeedComment {
   id: string;
@@ -138,6 +139,7 @@ export default function HomeFeedPage() {
   const [storyMediaKind, setStoryMediaKind] = useState<"image" | "video">("image");
   const [storyCaption, setStoryCaption] = useState("");
   const [storyUploading, setStoryUploading] = useState(false);
+  const [storyUploadProgress, setStoryUploadProgress] = useState(0);
   const [storyNotice, setStoryNotice] = useState<string | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
@@ -273,41 +275,36 @@ export default function HomeFeedPage() {
     setReplyTarget(null);
   };
 
-  const handleStoryFile = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const isVideo = file.type.startsWith("video/");
-    const maxBytes = isVideo ? 50 * 1024 * 1024 : 10 * 1024 * 1024;
-    if (file.size > maxBytes) {
-      setStoryNotice(isVideo ? "Videos must be 50 MB or smaller." : "Photos must be 10 MB or smaller.");
-      e.target.value = "";
-      return;
-    }
-
+  const processStoryFile = async (file: File) => {
     setStoryNotice(null);
     setStoryUploading(true);
-    const form = new FormData();
-    form.append("file", file);
-    try {
-      const res = await fetch("/api/media/upload", { method: "POST", body: form });
-      const data = (await res.json()) as {
-        ok: boolean;
-        url?: string;
-        kind?: "image" | "video";
-        message?: string;
-      };
-      if (data.ok && data.url) {
-        setStoryMediaUrl(data.url);
-        setStoryMediaKind(data.kind === "video" ? "video" : "image");
-      } else {
-        setStoryNotice(data.message ?? "Upload failed.");
-      }
-    } catch {
-      setStoryNotice("Could not upload file.");
-    } finally {
-      setStoryUploading(false);
-      e.target.value = "";
+    setStoryUploadProgress(1);
+    const res = await uploadClientMedia(file, {
+      allowedKinds: ["image", "video"],
+      onProgress: (pct) => setStoryUploadProgress(pct),
+    });
+    if (res.ok) {
+      setStoryMediaUrl(res.url);
+      setStoryMediaKind(res.kind);
+    } else {
+      setStoryNotice(res.message);
     }
+    setStoryUploading(false);
+    setStoryUploadProgress(0);
+  };
+
+  const handleStoryFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    await processStoryFile(file);
+  };
+
+  const handleStoryDrop = async (e: DragEvent<HTMLLabelElement>) => {
+    e.preventDefault();
+    if (storyUploading) return;
+    const file = e.dataTransfer.files?.[0];
+    if (file) await processStoryFile(file);
   };
 
   const publishStory = async () => {
@@ -644,7 +641,9 @@ export default function HomeFeedPage() {
                             </span>
                           )}
                         </div>
-                        <p className="text-[11px] text-neutral-400">{post.location}</p>
+                        {post.location && (
+                          <p className="text-[11px] text-neutral-400">{post.location}</p>
+                        )}
                       </div>
                     </Link>
                     <div className="flex items-center gap-3">
@@ -721,15 +720,17 @@ export default function HomeFeedPage() {
                       </button>
                     </div>
 
-                    <p className="text-sm text-neutral-200">
-                      <Link
-                        href={`/profile?handle=${encodeURIComponent(post.handle)}`}
-                        className="mr-1.5 font-semibold text-white hover:underline"
-                      >
-                        {post.handle}
-                      </Link>
-                      {post.caption}
-                    </p>
+                    {post.caption && (
+                      <p className="text-sm text-neutral-200">
+                        <Link
+                          href={`/profile?handle=${encodeURIComponent(post.handle)}`}
+                          className="mr-1.5 font-semibold text-white hover:underline"
+                        >
+                          {post.handle}
+                        </Link>
+                        {post.caption}
+                      </p>
+                    )}
 
                     {/* Instagram-style "View all X comments" trigger */}
                     {post.comments.length > 0 && (
@@ -1489,26 +1490,48 @@ export default function HomeFeedPage() {
               </button>
             </div>
           ) : (
-            <label className="flex h-48 cursor-pointer flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-white/25 bg-white/5 p-4 text-center transition hover:border-[var(--accent)]">
+            <label
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={handleStoryDrop}
+              className="flex h-48 cursor-pointer flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-white/25 bg-white/5 p-4 text-center transition hover:border-[var(--accent)]"
+            >
               <div className="flex items-center gap-2 text-neutral-300">
                 <ImagePlus className="h-9 w-9" />
                 <Video className="h-9 w-9" />
               </div>
-              <span className="text-xs text-neutral-300">
-                {storyUploading
-                  ? "Uploading media..."
-                  : "Upload a Photo (up to 10 MB) or Video (up to 50 MB) from your computer"}
-              </span>
-              <span
-                className="flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-[#0b0c10]"
-                style={{ backgroundColor: "var(--accent)" }}
-              >
-                <Upload className="h-3.5 w-3.5" />
-                Select Photo or Video
-              </span>
+              {storyUploading ? (
+                <div className="w-full max-w-xs space-y-2">
+                  <p className="font-mono text-xs text-white">
+                    Uploading story... {storyUploadProgress}%
+                  </p>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/15">
+                    <div
+                      className="h-full rounded-full transition-all duration-150"
+                      style={{
+                        width: `${storyUploadProgress}%`,
+                        backgroundColor: "var(--accent)",
+                      }}
+                    />
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <span className="text-xs text-neutral-300">
+                    Drag &amp; drop or upload a Photo (up to 15 MB) or Video (up to 200 MB)
+                  </span>
+                  <span
+                    className="flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-[#0b0c10]"
+                    style={{ backgroundColor: "var(--accent)" }}
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    Select Photo or Video
+                  </span>
+                </>
+              )}
               <input
                 type="file"
-                accept="image/jpeg,image/png,image/webp,video/mp4,video/webm,video/quicktime"
+                disabled={storyUploading}
+                accept="image/jpeg,image/png,image/webp,video/*"
                 onChange={handleStoryFile}
                 className="hidden"
               />
@@ -1518,7 +1541,7 @@ export default function HomeFeedPage() {
             value={storyCaption}
             onChange={(e) => setStoryCaption(e.target.value)}
             maxLength={140}
-            placeholder="Add a caption (expires automatically in 24h)..."
+            placeholder="Add a caption (optional · expires in 24h)..."
             className="w-full rounded-xl border border-white/10 bg-black/45 px-3.5 py-2.5 text-sm text-white outline-none focus:border-[var(--accent)]"
           />
           <button

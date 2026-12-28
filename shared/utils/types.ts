@@ -2,7 +2,7 @@ export type ViewMode = "owner" | "visitor";
 export type LayoutMode = "fixed" | "messy";
 export type DriftTheme = "calm" | "water" | "desert" | "snow";
 export type MediaKind = "image" | "video";
-export type TrackEmbedKind = "track" | "playlist" | "album" | "audio";
+export type TrackEmbedKind = "track" | "playlist" | "album";
 
 export interface Track {
   id: string;
@@ -10,7 +10,6 @@ export interface Track {
   artist: string;
   spotifyId?: string;
   embedKind?: TrackEmbedKind;
-  audioUrl?: string;
   previewUrl?: string;
 }
 

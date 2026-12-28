@@ -51,6 +51,7 @@ import type {
   VisionPhoto,
 } from "@/shared/utils/types";
 import { parseSpotifyUrl } from "@/services/spotify/spotify-helper";
+import { uploadClientMedia } from "@/shared/utils/uploadMedia";
 import { COLOR_SWATCHES } from "@/app/profile/theme/presets";
 import { ProfileHero } from "./components/ProfileHero";
 import { PostcardDeck } from "./components/PostcardDeck";
@@ -127,6 +128,7 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
   const [isServerOwner, setIsServerOwner] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
   const [uploadingMedia, setUploadingMedia] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
@@ -292,10 +294,9 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
   const [formMediaKind, setFormMediaKind] = useState<MediaKind>("image");
   const [formColor, setFormColor] = useState("#eb6a52");
 
-  // Music & Playlist modal form states
+  // Music & Playlist modal form states (Official Spotify Links Only)
   const [formTrackUrl, setFormTrackUrl] = useState("");
   const [formArtist, setFormArtist] = useState("");
-  const [formAudioUrl, setFormAudioUrl] = useState("");
   const [formPlaylistUrl, setFormPlaylistUrl] = useState("");
   const [formPlaylistTitle, setFormPlaylistTitle] = useState("");
   const [resolvingMusic, setResolvingMusic] = useState(false);
@@ -379,58 +380,23 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
   const uploadMediaFile = useCallback(
     async (
       file: File,
-      allowedKinds: Array<"image" | "video" | "audio">
-    ): Promise<{ url: string; kind: "image" | "video" | "audio" } | null> => {
-      const isVid = file.type.startsWith("video/");
-      const isAud = file.type.startsWith("audio/");
-      const isImg = file.type.startsWith("image/");
-
-      if (
-        (isImg && !allowedKinds.includes("image")) ||
-        (isVid && !allowedKinds.includes("video")) ||
-        (isAud && !allowedKinds.includes("audio"))
-      ) {
-        showToast("Unsupported file format for this section.");
-        return null;
-      }
-
-      const maxBytes = isVid
-        ? 50 * 1024 * 1024
-        : isAud
-        ? 20 * 1024 * 1024
-        : 10 * 1024 * 1024;
-      if (file.size > maxBytes) {
-        showToast(
-          isVid
-            ? "Videos must be 50 MB or smaller."
-            : isAud
-            ? "Audio files must be 20 MB or smaller."
-            : "Photos must be 10 MB or smaller."
-        );
-        return null;
-      }
-
+      allowedKinds: Array<"image" | "video">
+    ): Promise<{ url: string; kind: "image" | "video" } | null> => {
       setUploadingMedia(true);
-      const form = new FormData();
-      form.append("file", file);
+      setUploadProgress(1);
       try {
-        const res = await fetch("/api/media/upload", { method: "POST", body: form });
-        const data = (await res.json()) as {
-          ok: boolean;
-          url?: string;
-          kind?: "image" | "video" | "audio";
-          message?: string;
-        };
-        if (data.ok && data.url && data.kind) {
-          return { url: data.url, kind: data.kind };
+        const res = await uploadClientMedia(file, {
+          allowedKinds,
+          onProgress: (pct) => setUploadProgress(pct),
+        });
+        if (res.ok) {
+          return { url: res.url, kind: res.kind };
         }
-        showToast(data.message ?? "Upload failed.");
-        return null;
-      } catch {
-        showToast("Could not reach media upload server.");
+        showToast(res.message);
         return null;
       } finally {
         setUploadingMedia(false);
+        setUploadProgress(0);
       }
     },
     [showToast]
@@ -469,22 +435,9 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
     const file = e.target.files?.[0];
     if (!file) return;
     uploadMediaFile(file, ["image", "video"]).then((res) => {
-      if (res && (res.kind === "image" || res.kind === "video")) {
+      if (res) {
         setFormImage(res.url);
         setFormMediaKind(res.kind);
-      }
-    });
-    e.target.value = "";
-  };
-
-  const handleAudioPick = (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const guessedTitle = file.name.replace(/\.[^.]+$/, "").slice(0, 48);
-    uploadMediaFile(file, ["audio"]).then((res) => {
-      if (res && res.kind === "audio") {
-        setFormAudioUrl(res.url);
-        if (!formTitle.trim() && guessedTitle) setFormTitle(guessedTitle);
       }
     });
     e.target.value = "";
@@ -543,7 +496,6 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
     setFormTitle("");
     setFormArtist("");
     setFormTrackUrl("");
-    setFormAudioUrl("");
     setFormPlaylistUrl("");
     setFormPlaylistTitle("");
     setModal({ type: "addMusic" });
@@ -583,12 +535,14 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
 
   const savePostcard = () => {
     const safeColor = sanitizeHexColor(formColor, activeCard.accentColor);
+    const nextTitle = sanitizeText(formTitle, 32);
+    const nextLocation = sanitizeText(formLocation, 24).toUpperCase();
     if (postcards.length === 0) {
       setPostcards([
         {
           id: uid("pc"),
-          title: sanitizeText(formTitle, 32) || activeCard.title,
-          location: sanitizeText(formLocation, 24).toUpperCase() || activeCard.location,
+          title: nextTitle,
+          location: nextLocation,
           imageUrl: sanitizeImageUrl(formImage, activeCard.imageUrl),
           accentColor: safeColor,
           glowColor: deriveDarkGlow(safeColor),
@@ -600,9 +554,8 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
           idx === safeCardIdx
             ? {
                 ...card,
-                title: sanitizeText(formTitle, 32) || card.title,
-                location:
-                  sanitizeText(formLocation, 24).toUpperCase() || card.location,
+                title: nextTitle,
+                location: nextLocation,
                 imageUrl: sanitizeImageUrl(formImage, card.imageUrl),
                 accentColor: safeColor,
                 glowColor: deriveDarkGlow(safeColor),
@@ -624,8 +577,8 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
     const safeImg = sanitizeImageUrl(formImage, activeCard.imageUrl);
     const nextCard: Postcard = {
       id: uid("pc"),
-      title: sanitizeText(formTitle, 32) || "New Postcard",
-      location: sanitizeText(formLocation, 24).toUpperCase() || "ARCHIVE",
+      title: sanitizeText(formTitle, 32),
+      location: sanitizeText(formLocation, 24).toUpperCase(),
       imageUrl: safeImg,
       accentColor: safeColor,
       glowColor: deriveDarkGlow(safeColor),
@@ -650,15 +603,20 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
   const saveMusic = () => {
     if (viewMode !== "owner") return;
 
+    if (formTrackUrl.trim() && !parseSpotifyUrl(formTrackUrl)) {
+      showToast("Paste a valid Spotify song URL (https://open.spotify.com/track/...).");
+      return;
+    }
+    if (formPlaylistUrl.trim() && !parseSpotifyUrl(formPlaylistUrl)) {
+      showToast("Paste a valid Spotify playlist URL (https://open.spotify.com/playlist/...).");
+      return;
+    }
+
     const addedItems: Track[] = [];
     const parsedPrimary = parseSpotifyUrl(formTrackUrl);
-    const hasPrimarySong =
-      Boolean(formTitle.trim()) || Boolean(parsedPrimary) || Boolean(formAudioUrl);
 
-    if (hasPrimarySong) {
-      const embedKind: TrackEmbedKind = formAudioUrl
-        ? "audio"
-        : parsedPrimary?.kind ?? "track";
+    if (parsedPrimary) {
+      const embedKind: TrackEmbedKind = parsedPrimary.kind;
       const fallbackTitle =
         embedKind === "playlist"
           ? "Featured Playlist"
@@ -670,10 +628,9 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
         title: sanitizeText(formTitle, 48) || fallbackTitle,
         artist:
           sanitizeText(formArtist, 40) ||
-          (embedKind === "playlist" ? "Spotify Playlist" : "Profile Audio"),
-        spotifyId: parsedPrimary?.id,
+          (embedKind === "playlist" ? "Spotify Playlist" : "Spotify"),
+        spotifyId: parsedPrimary.id,
         embedKind,
-        audioUrl: formAudioUrl || undefined,
       });
     }
 
@@ -690,7 +647,7 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
     }
 
     if (addedItems.length === 0) {
-      showToast("Add a song link/audio file or paste your Spotify playlist link.");
+      showToast("Paste an official Spotify song or playlist link.");
       return;
     }
 
@@ -735,11 +692,11 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
       setModal(null);
       showToast("24h note posted");
     } else {
-      const label = sanitizeText(formTitle, 20);
-      if (!label || !formImage) {
-        showToast("Upload a photo or video and enter a highlight label.");
+      if (!formImage) {
+        showToast("Upload a photo or video first.");
         return;
       }
+      const label = sanitizeText(formTitle, 20);
       setHighlights((prev) => [
         ...prev,
         {
@@ -791,16 +748,20 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
   };
 
   const saveEditedPhoto = (photoId: string) => {
-    const title = sanitizeText(formTitle, 40);
     const imageUrl = sanitizeImageUrl(formImage);
-    if (!title || !imageUrl) return;
+    if (!imageUrl) {
+      showToast("Please upload a valid photo.");
+      return;
+    }
+    const title = sanitizeText(formTitle, 40);
+    const location = sanitizeText(formLocation, 28);
     setPhotos((prev) =>
       prev.map((p) =>
         p.id === photoId
           ? {
               ...p,
               title,
-              location: sanitizeText(formLocation, 28) || "Archive",
+              location,
               albumId: formAlbumId || p.albumId,
               imageUrl,
             }
@@ -813,12 +774,13 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
 
   const savePhoto = () => {
     if (photos.length >= MAX_VISION_PHOTOS) return;
-    const title = sanitizeText(formTitle, 40);
     const imageUrl = sanitizeImageUrl(formImage);
-    if (!title || !imageUrl) {
-      showToast("Add a photo title and upload an image first.");
+    if (!imageUrl) {
+      showToast("Upload a photo from your computer first.");
       return;
     }
+    const title = sanitizeText(formTitle, 40);
+    const location = sanitizeText(formLocation, 28);
     let targetAlbumId = formAlbumId || albums[0]?.id;
     if (!targetAlbumId) {
       targetAlbumId = uid("alb");
@@ -829,7 +791,7 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
       {
         id: uid("ph"),
         title,
-        location: sanitizeText(formLocation, 28) || "Archive",
+        location,
         albumId: targetAlbumId,
         imageUrl,
         bookmarked: false,
@@ -1146,18 +1108,20 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
         >
           <div className="space-y-4">
             <label className="block text-xs text-neutral-400">
-              Card title
+              Card title (optional)
               <input
                 value={formTitle}
                 onChange={(e) => setFormTitle(e.target.value)}
+                placeholder="Optional title"
                 className="mt-1 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none focus:border-[var(--accent)]"
               />
             </label>
             <label className="block text-xs text-neutral-400">
-              Location / label
+              Location / label (optional)
               <input
                 value={formLocation}
                 onChange={(e) => setFormLocation(e.target.value)}
+                placeholder="Optional location"
                 className="mt-1 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none focus:border-[var(--accent)]"
               />
             </label>
@@ -1243,7 +1207,7 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
           </div>
         </Modal>
 
-        {/* ADD PROFILE MUSIC + USER PLAYLIST MODAL (SIMULTANEOUS!) */}
+        {/* ADD PROFILE MUSIC + USER PLAYLIST MODAL (OFFICIAL SPOTIFY LINKS ONLY) */}
         <Modal
           open={modal?.type === "addMusic"}
           title="Add Profile Music & Playlist"
@@ -1251,14 +1215,14 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
         >
           <div className="space-y-4">
             <p className="text-xs text-neutral-300">
-              Add a featured profile song <strong>and</strong> attach your Spotify playlist at the same time. Music keeps playing even when you switch tabs (click <strong>×</strong> anytime to stop).
+              Attach an official Spotify song <strong>and</strong> your Spotify playlist at the same time. Music keeps playing even when you switch tabs (click <strong>×</strong> anytime to stop).
             </p>
 
-            {/* 1. Profile Song (Spotify Track OR Local Audio Upload) */}
+            {/* 1. Profile Song (Official Spotify Link Only) */}
             <div className="space-y-2.5 rounded-2xl border border-white/10 bg-white/[0.03] p-3.5">
               <p className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-[var(--accent)]">
                 <Music className="h-3.5 w-3.5" />
-                1. Featured Profile Song
+                1. Featured Profile Song (Spotify)
               </p>
 
               <input
@@ -1271,43 +1235,17 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
                 className="w-full rounded-xl border border-white/10 bg-black/45 px-3 py-2 text-xs text-white outline-none focus:border-[var(--accent)]"
               />
 
-              <div className="flex items-center gap-2">
-                <label className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-white/20 bg-white/5 px-3 py-2 text-xs text-neutral-200 transition hover:border-[var(--accent)]">
-                  <Upload className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  {formAudioUrl
-                    ? "Audio uploaded (click to replace)"
-                    : uploadingMedia
-                    ? "Uploading audio..."
-                    : "Or upload MP3 / M4A / WAV from computer"}
-                  <input
-                    type="file"
-                    accept="audio/mpeg,audio/mp3,audio/wav,audio/mp4,audio/x-m4a,audio/ogg"
-                    onChange={handleAudioPick}
-                    className="hidden"
-                  />
-                </label>
-                {formAudioUrl && (
-                  <button
-                    type="button"
-                    onClick={() => setFormAudioUrl("")}
-                    className="rounded-full bg-white/10 p-1.5 text-neutral-300 hover:text-white"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                )}
-              </div>
-
               <div className="grid grid-cols-2 gap-2.5">
                 <input
                   value={formTitle}
                   onChange={(e) => setFormTitle(e.target.value)}
-                  placeholder={resolvingMusic ? "Fetching title..." : "Song title"}
+                  placeholder={resolvingMusic ? "Fetching title..." : "Song title (auto-filled)"}
                   className="rounded-xl border border-white/10 bg-black/45 px-3 py-2 text-xs text-white outline-none focus:border-[var(--accent)]"
                 />
                 <input
                   value={formArtist}
                   onChange={(e) => setFormArtist(e.target.value)}
-                  placeholder="Artist name"
+                  placeholder="Artist name (optional)"
                   className="rounded-xl border border-white/10 bg-black/45 px-3 py-2 text-xs text-white outline-none focus:border-[var(--accent)]"
                 />
               </div>
@@ -1454,8 +1392,8 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
                     </div>
                     <span className="text-xs text-neutral-300">
                       {uploadingMedia
-                        ? "Uploading media..."
-                        : "Choose a Photo (JPG, PNG, WebP) or Video (MP4, WebM, MOV)"}
+                        ? `Uploading media... ${uploadProgress}%`
+                        : "Choose a Photo (up to 15 MB) or Video (up to 200 MB)"}
                     </span>
                     <span
                       className="flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-[#0b0c10]"
@@ -1466,7 +1404,7 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
                     </span>
                     <input
                       type="file"
-                      accept="image/jpeg,image/png,image/webp,video/mp4,video/webm,video/quicktime"
+                      accept="image/jpeg,image/png,image/webp,video/*"
                       onChange={handleStoryMediaPick}
                       className="hidden"
                     />
@@ -1474,12 +1412,12 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
                 )}
 
                 <label className="block text-xs text-neutral-400">
-                  Highlight label
+                  Highlight label (optional)
                   <input
                     maxLength={20}
                     value={formTitle}
                     onChange={(e) => setFormTitle(e.target.value)}
-                    placeholder="e.g., Bangalore, Campus, Travel"
+                    placeholder="Optional label (e.g., Campus, Travel)"
                     className="mt-1 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none focus:border-[var(--accent)]"
                   />
                 </label>
@@ -1611,33 +1549,38 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
           )}
         </Modal>
 
-        {/* Add Vision Photo Modal */}
+        {/* Add Vision Photo Modal (Title & Location 100% Optional) */}
         <Modal
           open={modal?.type === "addPhoto"}
           title={`Add Photo (${photos.length}/${MAX_VISION_PHOTOS})`}
           onClose={() => setModal(null)}
         >
           <div className="space-y-4">
-            <label className="block text-xs text-neutral-400">
-              Photo title
-              <input
-                maxLength={40}
-                value={formTitle}
-                onChange={(e) => setFormTitle(e.target.value)}
-                placeholder="e.g., Seine at Dusk"
-                className="mt-1 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none focus:border-[var(--accent)]"
-              />
-            </label>
-            <label className="block text-xs text-neutral-400">
-              Location
-              <input
-                maxLength={28}
-                value={formLocation}
-                onChange={(e) => setFormLocation(e.target.value)}
-                placeholder="e.g., Paris"
-                className="mt-1 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none focus:border-[var(--accent)]"
-              />
-            </label>
+            <div className="flex items-center gap-4">
+              <div className="h-20 w-20 shrink-0 overflow-hidden rounded-xl border border-white/15 bg-black/50">
+                {formImage && (
+                  <img
+                    src={formImage}
+                    alt="New photo preview"
+                    className="h-full w-full object-cover"
+                  />
+                )}
+              </div>
+              <label className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-white/25 bg-white/5 px-3 py-4 text-xs font-medium text-white transition hover:border-[var(--accent)] hover:text-[var(--accent)]">
+                <Upload className="h-4 w-4" />
+                {uploadingMedia
+                  ? `Uploading... ${uploadProgress}%`
+                  : formImage
+                  ? "Replace selected photo (max 15 MB)"
+                  : "Upload photo from computer (max 15 MB)"}
+                <input
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  onChange={(e) => handleImagePick(e, setFormImage)}
+                  className="hidden"
+                />
+              </label>
+            </div>
             <label className="block text-xs text-neutral-400">
               Album
               <select
@@ -1652,30 +1595,29 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
                 ))}
               </select>
             </label>
-            <div className="flex items-center gap-4">
-              <div className="h-20 w-20 shrink-0 overflow-hidden rounded-xl border border-white/15 bg-black/50">
-                {formImage && (
-                  <img
-                    src={formImage}
-                    alt="New photo preview"
-                    className="h-full w-full object-cover"
-                  />
-                )}
-              </div>
-              <label className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-white/25 bg-white/5 px-3 py-4 text-xs font-medium text-white transition hover:border-[var(--accent)] hover:text-[var(--accent)]">
-                <Upload className="h-4 w-4" />
-                {uploadingMedia ? "Uploading..." : "Upload photo from computer (max 10 MB)"}
-                <input
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp"
-                  onChange={(e) => handleImagePick(e, setFormImage)}
-                  className="hidden"
-                />
-              </label>
-            </div>
+            <label className="block text-xs text-neutral-400">
+              Photo title (optional)
+              <input
+                maxLength={40}
+                value={formTitle}
+                onChange={(e) => setFormTitle(e.target.value)}
+                placeholder="Optional title"
+                className="mt-1 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none focus:border-[var(--accent)]"
+              />
+            </label>
+            <label className="block text-xs text-neutral-400">
+              Location (optional)
+              <input
+                maxLength={28}
+                value={formLocation}
+                onChange={(e) => setFormLocation(e.target.value)}
+                placeholder="Optional location"
+                className="mt-1 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none focus:border-[var(--accent)]"
+              />
+            </label>
             <button
               type="button"
-              disabled={uploadingMedia}
+              disabled={uploadingMedia || !formImage}
               onClick={savePhoto}
               className="w-full rounded-full py-2.5 text-sm font-semibold text-[#0b0c10] disabled:opacity-50"
               style={{ backgroundColor: "var(--accent)" }}
@@ -1705,7 +1647,9 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
                 </div>
                 <label className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-white/25 bg-white/5 px-3 py-4 text-xs font-medium text-white transition hover:border-[var(--accent)] hover:text-[var(--accent)]">
                   <Upload className="h-4 w-4" />
-                  {uploadingMedia ? "Uploading..." : "Replace with photo from computer"}
+                  {uploadingMedia
+                    ? `Uploading... ${uploadProgress}%`
+                    : "Replace with photo from computer"}
                   <input
                     type="file"
                     accept="image/jpeg,image/png,image/webp"
@@ -1715,20 +1659,22 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
                 </label>
               </div>
               <label className="block text-xs text-neutral-400">
-                Photo title
+                Photo title (optional)
                 <input
                   maxLength={40}
                   value={formTitle}
                   onChange={(e) => setFormTitle(e.target.value)}
+                  placeholder="Optional title"
                   className="mt-1 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none focus:border-[var(--accent)]"
                 />
               </label>
               <label className="block text-xs text-neutral-400">
-                Location
+                Location (optional)
                 <input
                   maxLength={28}
                   value={formLocation}
                   onChange={(e) => setFormLocation(e.target.value)}
+                  placeholder="Optional location"
                   className="mt-1 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none focus:border-[var(--accent)]"
                 />
               </label>
