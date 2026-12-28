@@ -10,10 +10,14 @@ import {
   ImagePlus,
   Link2,
   MessageCircle,
+  Play,
   Plus,
   Send,
   Trash2,
   Upload,
+  Video,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import { AppShell } from "@/shared/components/AppShell";
@@ -22,8 +26,13 @@ import { formatTimeLeft } from "@/shared/utils/security";
 
 interface FeedComment {
   id: string;
+  parentId?: string | null;
   user: string;
+  avatar?: string | null;
   text: string;
+  createdAt?: number;
+  likes?: number;
+  liked?: boolean;
   canDelete?: boolean;
 }
 
@@ -37,6 +46,8 @@ interface FeedPost {
   location: string;
   imageUrl: string;
   caption: string;
+  createdAt?: number;
+  allowComments?: string;
   likes: number;
   liked: boolean;
   saved: boolean;
@@ -62,6 +73,7 @@ interface StoryGroup {
   items: Array<{
     id: string;
     imageUrl: string;
+    mediaKind?: "image" | "video";
     caption: string;
     createdAt: number;
     expiresAt: number;
@@ -81,6 +93,19 @@ interface ChatChannel {
   kind: string;
 }
 
+function formatAge(createdAt: number | undefined, nowTs: number | null): string {
+  if (!createdAt || !nowTs) return "";
+  const diffSec = Math.max(1, Math.floor((nowTs - createdAt) / 1000));
+  if (diffSec < 60) return `${diffSec}s`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 7) return `${diffDay}d`;
+  return `${Math.floor(diffDay / 7)}w`;
+}
+
 export default function HomeFeedPage() {
   const [posts, setPosts] = useState<FeedPost[]>([]);
   const [suggested, setSuggested] = useState<SuggestedUser[]>([]);
@@ -92,14 +117,27 @@ export default function HomeFeedPage() {
   const [toast, setToast] = useState<string | null>(null);
   const [nowTs, setNowTs] = useState<number | null>(null);
 
+  // Instagram-Style Split-Screen Post & All-Comments Modal state
+  const [detailPostId, setDetailPostId] = useState<string | null>(null);
+  const [modalCommentDraft, setModalCommentDraft] = useState("");
+  const [replyTarget, setReplyTarget] = useState<{
+    parentId: string;
+    handle: string;
+  } | null>(null);
+  const [expandedReplies, setExpandedReplies] = useState<Record<string, boolean>>({});
+  const modalInputRef = useRef<HTMLInputElement | null>(null);
+
   // Full-screen Story Viewer state
   const [activeGroupIdx, setActiveGroupIdx] = useState<number | null>(null);
   const [activeItemIdx, setActiveItemIdx] = useState(0);
+  const [storyMuted, setStoryMuted] = useState(false);
 
-  // Add Your Story modal state
+  // Add Your 24h Story modal state (Photos & Videos!)
   const [addStoryOpen, setAddStoryOpen] = useState(false);
-  const [storyImg, setStoryImg] = useState("");
+  const [storyMediaUrl, setStoryMediaUrl] = useState("");
+  const [storyMediaKind, setStoryMediaKind] = useState<"image" | "video">("image");
   const [storyCaption, setStoryCaption] = useState("");
+  const [storyUploading, setStoryUploading] = useState(false);
   const [storyNotice, setStoryNotice] = useState<string | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
@@ -130,6 +168,7 @@ export default function HomeFeedPage() {
 
   useEffect(() => {
     setNowTs(Date.now());
+    const tick = window.setInterval(() => setNowTs(Date.now()), 30_000);
     loadStories();
     loadFeed();
 
@@ -155,12 +194,12 @@ export default function HomeFeedPage() {
     const onPostCreated = () => loadFeed();
     window.addEventListener("meridian:post-created", onPostCreated);
     return () => {
+      window.clearInterval(tick);
       window.removeEventListener("meridian:post-created", onPostCreated);
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
   }, [loadFeed, loadStories]);
 
-  // Support #post-<id> hash deep-link from notifications
   useEffect(() => {
     if (posts.length === 0) return;
     const hash = window.location.hash.replace(/^#/, "");
@@ -173,6 +212,7 @@ export default function HomeFeedPage() {
 
   const activeGroup = activeGroupIdx !== null ? storyGroups[activeGroupIdx] : null;
   const activeStory = activeGroup?.items[activeItemIdx] ?? null;
+  const detailPost = detailPostId ? posts.find((p) => p.id === detailPostId) ?? null : null;
 
   const goNextStory = useCallback(() => {
     if (activeGroupIdx === null || !activeGroup) return;
@@ -197,10 +237,11 @@ export default function HomeFeedPage() {
     }
   }, [activeGroupIdx, activeItemIdx, storyGroups]);
 
-  // Auto-advance active story slide every 6 seconds + keyboard navigation
+  // Auto-advance photo stories after 6s (video stories advance onEnded, capped at 30s) + keyboard controls
   useEffect(() => {
     if (!activeGroup || !activeStory) return;
-    const timer = window.setTimeout(goNextStory, 6000);
+    const durationMs = activeStory.mediaKind === "video" ? 30_000 : 6_000;
+    const timer = window.setTimeout(goNextStory, durationMs);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "ArrowRight") goNextStory();
       else if (e.key === "ArrowLeft") goPrevStory();
@@ -213,41 +254,85 @@ export default function HomeFeedPage() {
     };
   }, [activeGroup, activeStory, goNextStory, goPrevStory]);
 
+  // Close Instagram Comments Lightbox on Escape
+  useEffect(() => {
+    if (!detailPostId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setDetailPostId(null);
+        setReplyTarget(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [detailPostId]);
+
+  const openPostCommentsModal = (postId: string) => {
+    setDetailPostId(postId);
+    setModalCommentDraft("");
+    setReplyTarget(null);
+  };
+
   const handleStoryFile = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 10 * 1024 * 1024) {
-      setStoryNotice("Photos must be 10 MB or smaller.");
+    const isVideo = file.type.startsWith("video/");
+    const maxBytes = isVideo ? 50 * 1024 * 1024 : 10 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      setStoryNotice(isVideo ? "Videos must be 50 MB or smaller." : "Photos must be 10 MB or smaller.");
       e.target.value = "";
       return;
     }
+
+    setStoryNotice(null);
+    setStoryUploading(true);
     const form = new FormData();
     form.append("file", file);
-    const res = await fetch("/api/media/upload", { method: "POST", body: form });
-    const data = (await res.json()) as { ok: boolean; url?: string; message?: string };
-    if (data.ok && data.url) setStoryImg(data.url);
-    else setStoryNotice(data.message ?? "Upload failed.");
-    e.target.value = "";
+    try {
+      const res = await fetch("/api/media/upload", { method: "POST", body: form });
+      const data = (await res.json()) as {
+        ok: boolean;
+        url?: string;
+        kind?: "image" | "video";
+        message?: string;
+      };
+      if (data.ok && data.url) {
+        setStoryMediaUrl(data.url);
+        setStoryMediaKind(data.kind === "video" ? "video" : "image");
+      } else {
+        setStoryNotice(data.message ?? "Upload failed.");
+      }
+    } catch {
+      setStoryNotice("Could not upload file.");
+    } finally {
+      setStoryUploading(false);
+      e.target.value = "";
+    }
   };
 
   const publishStory = async () => {
-    if (!storyImg) {
-      setStoryNotice("Please upload a photo for your story.");
+    if (!storyMediaUrl) {
+      setStoryNotice("Please select a photo or video from your computer first.");
       return;
     }
     const res = await fetch("/api/stories", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ imageUrl: storyImg, caption: storyCaption }),
+      body: JSON.stringify({
+        imageUrl: storyMediaUrl,
+        mediaKind: storyMediaKind,
+        caption: storyCaption,
+      }),
     });
     const data = (await res.json()) as { ok: boolean; message?: string };
     if (data.ok) {
       setAddStoryOpen(false);
-      setStoryImg("");
+      setStoryMediaUrl("");
+      setStoryMediaKind("image");
       setStoryCaption("");
       setStoryNotice(null);
       loadStories();
-      showToast("Story posted!");
+      showToast("24h story shared!");
     } else {
       setStoryNotice(data.message ?? "Could not post story.");
     }
@@ -296,7 +381,7 @@ export default function HomeFeedPage() {
           p.id === postId ? { ...p, saved: Boolean(data.saved) } : p
         )
       );
-      showToast(data.saved ? "Post bookmarked" : "Removed bookmark");
+      showToast(data.saved ? "Post saved" : "Removed from saved");
     }
   };
 
@@ -307,46 +392,91 @@ export default function HomeFeedPage() {
       body: JSON.stringify({ action: "delete", postId }),
     });
     if (res.ok) {
+      if (detailPostId === postId) setDetailPostId(null);
       setPosts((prev) => prev.filter((p) => p.id !== postId));
       showToast("Post deleted");
     }
   };
 
-  const handleComment = async (postId: string) => {
-    const text = (drafts[postId] ?? "").trim();
-    if (!text) return;
+  const submitPostComment = async (
+    postId: string,
+    rawText: string,
+    parentId?: string | null
+  ): Promise<boolean> => {
+    const text = rawText.trim();
+    if (!text) return false;
     const res = await fetch("/api/feed", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "comment", postId, comment: text }),
+      body: JSON.stringify({
+        action: "comment",
+        postId,
+        comment: text,
+        parentId: parentId ?? null,
+      }),
     });
     const data = (await res.json()) as {
       ok: boolean;
-      id?: string;
-      user?: string;
-      text?: string;
-      canDelete?: boolean;
+      message?: string;
+      comment?: FeedComment;
     };
-    if (data.ok && data.text) {
+    if (data.ok && data.comment) {
+      setPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId
+            ? { ...p, comments: [...p.comments, data.comment!] }
+            : p
+        )
+      );
+      if (parentId) {
+        setExpandedReplies((prev) => ({ ...prev, [parentId]: true }));
+      }
+      return true;
+    }
+    if (data.message) showToast(data.message);
+    return false;
+  };
+
+  const handleInlineComment = async (postId: string) => {
+    const ok = await submitPostComment(postId, drafts[postId] ?? "");
+    if (ok) setDrafts((prev) => ({ ...prev, [postId]: "" }));
+  };
+
+  const handleModalComment = async () => {
+    if (!detailPost) return;
+    const ok = await submitPostComment(
+      detailPost.id,
+      modalCommentDraft,
+      replyTarget?.parentId ?? null
+    );
+    if (ok) {
+      setModalCommentDraft("");
+      setReplyTarget(null);
+    }
+  };
+
+  const handleToggleCommentLike = async (postId: string, commentId: string) => {
+    const res = await fetch("/api/feed", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "likeComment", commentId }),
+    });
+    const data = (await res.json()) as { ok: boolean; liked?: boolean; likes?: number };
+    if (data.ok) {
       setPosts((prev) =>
         prev.map((p) =>
           p.id === postId
             ? {
                 ...p,
-                comments: [
-                  ...p.comments,
-                  {
-                    id: data.id ?? `c-${Date.now()}`,
-                    user: data.user ?? "",
-                    text: data.text!,
-                    canDelete: data.canDelete ?? true,
-                  },
-                ],
+                comments: p.comments.map((c) =>
+                  c.id === commentId
+                    ? { ...c, liked: Boolean(data.liked), likes: data.likes ?? c.likes }
+                    : c
+                ),
               }
             : p
         )
       );
-      setDrafts((prev) => ({ ...prev, [postId]: "" }));
     }
   };
 
@@ -360,7 +490,12 @@ export default function HomeFeedPage() {
       setPosts((prev) =>
         prev.map((p) =>
           p.id === postId
-            ? { ...p, comments: p.comments.filter((c) => c.id !== commentId) }
+            ? {
+                ...p,
+                comments: p.comments.filter(
+                  (c) => c.id !== commentId && c.parentId !== commentId
+                ),
+              }
             : p
         )
       );
@@ -416,9 +551,8 @@ export default function HomeFeedPage() {
     <AppShell>
       <div className="mx-auto grid max-w-6xl gap-12 lg:grid-cols-[minmax(0,600px)_320px] lg:justify-center">
         <div className="space-y-7">
-          {/* REAL 24-Hour Stories Bar (one ring per creator + Add Your Story) */}
+          {/* REAL 24-Hour Stories Bar (Photos & Videos!) */}
           <div className="highlights-scroll flex items-start gap-5 overflow-x-auto pb-2">
-            {/* Your Story trigger */}
             <button
               type="button"
               onClick={() => {
@@ -449,7 +583,6 @@ export default function HomeFeedPage() {
               </span>
             </button>
 
-            {/* Creator Story Rings */}
             {storyGroups.map((group, gIdx) => (
               <button
                 key={group.userId}
@@ -482,158 +615,198 @@ export default function HomeFeedPage() {
 
           {/* Live Feed Posts from SQLite */}
           <div className="space-y-8">
-            {posts.map((post) => (
-              <article
-                key={post.id}
-                id={`post-${post.id}`}
-                className="glass-panel overflow-hidden rounded-2xl"
-              >
-                <div className="flex items-center justify-between px-4 py-3.5">
-                  <Link
-                    href={`/profile?handle=${encodeURIComponent(post.handle)}`}
-                    className="flex items-center gap-3"
-                  >
-                    <img
-                      src={post.avatar}
-                      alt={post.author}
-                      className="h-9 w-9 rounded-full object-cover"
-                    />
-                    <div>
-                      <p className="text-sm font-medium text-white">{post.handle}</p>
-                      <p className="text-[11px] text-neutral-400">{post.location}</p>
-                    </div>
-                  </Link>
-                  <div className="flex items-center gap-3">
-                    <span
-                      className="font-mono text-[10px] uppercase tracking-wider"
-                      style={{ color: post.accentColor }}
-                    >
-                      {post.album}
-                    </span>
-                    {post.isMine && (
-                      <button
-                        type="button"
-                        aria-label="Delete post"
-                        title="Delete post"
-                        onClick={() => handleDeletePost(post.id)}
-                        className="rounded-full p-1 text-neutral-400 transition hover:bg-red-500/15 hover:text-red-300"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
-                    )}
-                  </div>
-                </div>
+            {posts.map((post) => {
+              const topComments = post.comments.filter((c) => !c.parentId);
+              const previewComments = topComments.slice(-2);
 
-                <div className="aspect-[4/3] w-full overflow-hidden bg-black">
-                  <img
-                    src={post.imageUrl}
-                    alt={post.caption}
-                    loading="lazy"
-                    decoding="async"
-                    className="h-full w-full object-cover"
-                  />
-                </div>
-
-                <div className="space-y-2.5 px-4 py-4">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-4">
-                      <button
-                        type="button"
-                        onClick={() => handleToggleLike(post.id)}
-                        className={`flex items-center gap-1.5 text-sm ${
-                          post.liked ? "text-[var(--accent)]" : "text-neutral-200"
-                        }`}
-                      >
-                        <Heart className={`h-5 w-5 ${post.liked ? "fill-current" : ""}`} />
-                        {post.likes}
-                      </button>
-                      <span className="flex items-center gap-1.5 text-sm text-neutral-200">
-                        <MessageCircle className="h-5 w-5" />
-                        {post.comments.length}
-                      </span>
-                      <button
-                        type="button"
-                        aria-label="Share post"
-                        onClick={() => setSharePost(post)}
-                        className="text-neutral-300 transition hover:text-white"
-                      >
-                        <Send className="h-4 w-4" />
-                      </button>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleToggleSave(post.id)}
-                      className={post.saved ? "text-[var(--accent)]" : "text-neutral-300"}
-                    >
-                      <Bookmark className={`h-5 w-5 ${post.saved ? "fill-current" : ""}`} />
-                    </button>
-                  </div>
-
-                  <p className="text-sm text-neutral-200">
+              return (
+                <article
+                  key={post.id}
+                  id={`post-${post.id}`}
+                  className="glass-panel overflow-hidden rounded-2xl"
+                >
+                  <div className="flex items-center justify-between px-4 py-3.5">
                     <Link
                       href={`/profile?handle=${encodeURIComponent(post.handle)}`}
-                      className="mr-1.5 font-semibold text-white hover:underline"
+                      className="flex items-center gap-3"
                     >
-                      {post.handle}
+                      <img
+                        src={post.avatar}
+                        alt={post.author}
+                        className="h-9 w-9 rounded-full object-cover"
+                      />
+                      <div>
+                        <div className="flex items-center gap-1.5">
+                          <p className="text-sm font-medium text-white">{post.handle}</p>
+                          {post.createdAt && nowTs && (
+                            <span className="text-xs text-neutral-500">
+                              · {formatAge(post.createdAt, nowTs)}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-neutral-400">{post.location}</p>
+                      </div>
                     </Link>
-                    {post.caption}
-                  </p>
+                    <div className="flex items-center gap-3">
+                      <span
+                        className="font-mono text-[10px] uppercase tracking-wider"
+                        style={{ color: post.accentColor }}
+                      >
+                        {post.album}
+                      </span>
+                      {post.isMine && (
+                        <button
+                          type="button"
+                          aria-label="Delete post"
+                          title="Delete post"
+                          onClick={() => handleDeletePost(post.id)}
+                          className="rounded-full p-1 text-neutral-400 transition hover:bg-red-500/15 hover:text-red-300"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
 
-                  {post.comments.length > 0 && (
-                    <ul className="space-y-1 text-xs text-neutral-300">
-                      {post.comments.map((c) => (
-                        <li key={c.id} className="group flex items-center justify-between gap-2">
-                          <span>
-                            <Link
-                              href={`/profile?handle=${encodeURIComponent(c.user)}`}
-                              className="mr-1.5 font-semibold text-white hover:underline"
-                            >
-                              {c.user}
-                            </Link>
-                            {c.text}
-                          </span>
-                          {(c.canDelete || post.isMine) && (
+                  <div
+                    onClick={() => openPostCommentsModal(post.id)}
+                    className="aspect-[4/3] w-full cursor-pointer overflow-hidden bg-black"
+                  >
+                    <img
+                      src={post.imageUrl}
+                      alt={post.caption}
+                      loading="lazy"
+                      decoding="async"
+                      className="h-full w-full object-cover"
+                    />
+                  </div>
+
+                  <div className="space-y-2.5 px-4 py-4">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-4">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleLike(post.id)}
+                          className={`flex items-center gap-1.5 text-sm ${
+                            post.liked ? "text-[var(--accent)]" : "text-neutral-200"
+                          }`}
+                        >
+                          <Heart className={`h-5 w-5 ${post.liked ? "fill-current" : ""}`} />
+                          {post.likes}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openPostCommentsModal(post.id)}
+                          aria-label="View all comments"
+                          className="flex items-center gap-1.5 text-sm text-neutral-200 transition hover:text-[var(--accent)]"
+                        >
+                          <MessageCircle className="h-5 w-5" />
+                          {post.comments.length}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="Share post"
+                          onClick={() => setSharePost(post)}
+                          className="text-neutral-300 transition hover:text-white"
+                        >
+                          <Send className="h-4 w-4" />
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleSave(post.id)}
+                        className={post.saved ? "text-[var(--accent)]" : "text-neutral-300"}
+                      >
+                        <Bookmark className={`h-5 w-5 ${post.saved ? "fill-current" : ""}`} />
+                      </button>
+                    </div>
+
+                    <p className="text-sm text-neutral-200">
+                      <Link
+                        href={`/profile?handle=${encodeURIComponent(post.handle)}`}
+                        className="mr-1.5 font-semibold text-white hover:underline"
+                      >
+                        {post.handle}
+                      </Link>
+                      {post.caption}
+                    </p>
+
+                    {/* Instagram-style "View all X comments" trigger */}
+                    {post.comments.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => openPostCommentsModal(post.id)}
+                        className="block text-xs text-neutral-400 transition hover:text-neutral-200"
+                      >
+                        View all {post.comments.length} comment
+                        {post.comments.length === 1 ? "" : "s"}
+                      </button>
+                    )}
+
+                    {previewComments.length > 0 && (
+                      <ul className="space-y-1 text-xs text-neutral-300">
+                        {previewComments.map((c) => (
+                          <li key={c.id} className="flex items-center justify-between gap-2">
+                            <span className="truncate">
+                              <Link
+                                href={`/profile?handle=${encodeURIComponent(c.user)}`}
+                                className="mr-1.5 font-semibold text-white hover:underline"
+                              >
+                                {c.user}
+                              </Link>
+                              {c.text}
+                            </span>
                             <button
                               type="button"
-                              aria-label="Delete comment"
-                              onClick={() => handleDeleteComment(post.id, c.id)}
-                              className="opacity-60 transition hover:text-red-300 group-hover:opacity-100"
+                              aria-label="Like comment"
+                              onClick={() => handleToggleCommentLike(post.id, c.id)}
+                              className="shrink-0 text-neutral-400 hover:text-[var(--accent)]"
                             >
-                              <X className="h-3 w-3" />
+                              <Heart
+                                className={`h-3 w-3 ${
+                                  c.liked ? "fill-[var(--accent)] text-[var(--accent)]" : ""
+                                }`}
+                              />
                             </button>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
 
-                  <div className="flex items-center gap-2 border-t border-white/10 pt-3">
-                    <input
-                      value={drafts[post.id] ?? ""}
-                      onChange={(e) =>
-                        setDrafts((prev) => ({ ...prev, [post.id]: e.target.value }))
-                      }
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") handleComment(post.id);
-                      }}
-                      placeholder="Add a comment..."
-                      className="flex-1 bg-transparent text-xs text-white outline-none placeholder:text-neutral-500"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => handleComment(post.id)}
-                      className="text-xs font-semibold text-[var(--accent)]"
-                    >
-                      Post
-                    </button>
+                    {post.allowComments === "none" && !post.isMine ? (
+                      <p className="border-t border-white/10 pt-3 text-xs text-neutral-500">
+                        Comments are turned off for this post.
+                      </p>
+                    ) : (
+                      <div className="flex items-center gap-2 border-t border-white/10 pt-3">
+                        <input
+                          value={drafts[post.id] ?? ""}
+                          onChange={(e) =>
+                            setDrafts((prev) => ({ ...prev, [post.id]: e.target.value }))
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") handleInlineComment(post.id);
+                          }}
+                          placeholder="Add a comment..."
+                          className="flex-1 bg-transparent text-xs text-white outline-none placeholder:text-neutral-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleInlineComment(post.id)}
+                          className="text-xs font-semibold text-[var(--accent)]"
+                        >
+                          Post
+                        </button>
+                      </div>
+                    )}
                   </div>
-                </div>
-              </article>
-            ))}
+                </article>
+              );
+            })}
           </div>
         </div>
 
-        {/* Right Sidebar: Real Logged-In User + Real Suggested Creators from SQLite */}
+        {/* Right Sidebar */}
         <aside className="hidden space-y-6 pt-2 lg:block">
           {me && (
             <div className="flex items-center justify-between gap-3">
@@ -698,6 +871,425 @@ export default function HomeFeedPage() {
         </aside>
       </div>
 
+      {/* INSTAGRAM-STYLE SPLIT-SCREEN POST & ALL-COMMENTS MODAL */}
+      {detailPost && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm"
+          onClick={() => {
+            setDetailPostId(null);
+            setReplyTarget(null);
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => {
+              setDetailPostId(null);
+              setReplyTarget(null);
+            }}
+            aria-label="Close post view"
+            className="fixed right-5 top-5 z-50 rounded-full bg-white/10 p-2 text-white transition hover:bg-white/20"
+          >
+            <X className="h-5 w-5" />
+          </button>
+
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Comments on ${detailPost.handle}'s post`}
+            onClick={(e) => e.stopPropagation()}
+            className="grid h-[min(86vh,760px)] w-full max-w-5xl overflow-hidden rounded-2xl border border-white/15 bg-[#0e1015] shadow-2xl lg:grid-cols-[1.18fr_420px]"
+          >
+            {/* Left Media Pane */}
+            <div className="hidden items-center justify-center bg-black lg:flex">
+              <img
+                src={detailPost.imageUrl}
+                alt={detailPost.caption}
+                className="max-h-[86vh] w-full object-contain"
+              />
+            </div>
+
+            {/* Right Instagram Thread Pane */}
+            <div className="flex h-full min-h-0 flex-col border-l border-white/10">
+              {/* Author Header */}
+              <div className="flex items-center justify-between border-b border-white/10 px-4 py-3.5">
+                <Link
+                  href={`/profile?handle=${encodeURIComponent(detailPost.handle)}`}
+                  onClick={() => setDetailPostId(null)}
+                  className="flex items-center gap-3"
+                >
+                  <img
+                    src={detailPost.avatar}
+                    alt={detailPost.author}
+                    className="h-8 w-8 rounded-full object-cover ring-1 ring-white/20"
+                  />
+                  <div>
+                    <p className="text-xs font-semibold text-white">{detailPost.handle}</p>
+                    <p className="text-[11px] text-neutral-400">{detailPost.location}</p>
+                  </div>
+                </Link>
+                {detailPost.isMine && (
+                  <button
+                    type="button"
+                    onClick={() => handleDeletePost(detailPost.id)}
+                    className="rounded-full p-1.5 text-neutral-400 transition hover:bg-red-500/15 hover:text-red-300"
+                    title="Delete post"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
+
+              {/* Scrollable Caption + Comments + Nested Replies */}
+              <div className="flex-1 space-y-4 overflow-y-auto px-4 py-4">
+                {/* Author Caption Row */}
+                <div className="flex items-start gap-3">
+                  <Link
+                    href={`/profile?handle=${encodeURIComponent(detailPost.handle)}`}
+                    onClick={() => setDetailPostId(null)}
+                    className="shrink-0"
+                  >
+                    <img
+                      src={detailPost.avatar}
+                      alt={detailPost.handle}
+                      className="h-8 w-8 rounded-full object-cover"
+                    />
+                  </Link>
+                  <div className="min-w-0 flex-1 text-xs leading-relaxed">
+                    <p className="text-neutral-100">
+                      <Link
+                        href={`/profile?handle=${encodeURIComponent(detailPost.handle)}`}
+                        onClick={() => setDetailPostId(null)}
+                        className="mr-1.5 font-semibold text-white hover:underline"
+                      >
+                        {detailPost.handle}
+                      </Link>
+                      {detailPost.caption}
+                    </p>
+                    {detailPost.createdAt && nowTs && (
+                      <p className="mt-1 text-[11px] text-neutral-500">
+                        {formatAge(detailPost.createdAt, nowTs)}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                {/* All Top-Level Comments + Collapsible Replies */}
+                {detailPost.comments.filter((c) => !c.parentId).length === 0 ? (
+                  <div className="py-12 text-center">
+                    <p className="font-serif text-xl text-white">No comments yet.</p>
+                    <p className="mt-1 text-xs text-neutral-400">Start the conversation.</p>
+                  </div>
+                ) : (
+                  detailPost.comments
+                    .filter((c) => !c.parentId)
+                    .map((comment) => {
+                      const replies = detailPost.comments.filter(
+                        (r) => r.parentId === comment.id
+                      );
+                      const isExpanded = Boolean(expandedReplies[comment.id]);
+
+                      return (
+                        <div key={comment.id} className="space-y-2.5">
+                          <div className="group flex items-start justify-between gap-2.5">
+                            <div className="flex min-w-0 flex-1 items-start gap-3">
+                              <Link
+                                href={`/profile?handle=${encodeURIComponent(comment.user)}`}
+                                onClick={() => setDetailPostId(null)}
+                                className="shrink-0"
+                              >
+                                {comment.avatar ? (
+                                  <img
+                                    src={comment.avatar}
+                                    alt={comment.user}
+                                    className="h-8 w-8 rounded-full object-cover"
+                                  />
+                                ) : (
+                                  <span className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 font-mono text-[10px] text-white">
+                                    {comment.user.replace("@", "").slice(0, 2).toUpperCase()}
+                                  </span>
+                                )}
+                              </Link>
+
+                              <div className="min-w-0 flex-1 text-xs">
+                                <p className="leading-relaxed text-neutral-200">
+                                  <Link
+                                    href={`/profile?handle=${encodeURIComponent(comment.user)}`}
+                                    onClick={() => setDetailPostId(null)}
+                                    className="mr-1.5 font-semibold text-white hover:underline"
+                                  >
+                                    {comment.user}
+                                  </Link>
+                                  {comment.text}
+                                </p>
+
+                                <div className="mt-1 flex items-center gap-3 text-[11px] text-neutral-400">
+                                  <span>{formatAge(comment.createdAt, nowTs) || "now"}</span>
+                                  {(comment.likes ?? 0) > 0 && (
+                                    <span className="font-semibold">
+                                      {comment.likes} like{comment.likes === 1 ? "" : "s"}
+                                    </span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setReplyTarget({
+                                        parentId: comment.id,
+                                        handle: comment.user,
+                                      });
+                                      modalInputRef.current?.focus();
+                                    }}
+                                    className="font-semibold hover:text-white"
+                                  >
+                                    Reply
+                                  </button>
+                                  {(comment.canDelete || detailPost.isMine) && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleDeleteComment(detailPost.id, comment.id)
+                                      }
+                                      className="opacity-0 transition hover:text-red-300 group-hover:opacity-100"
+                                    >
+                                      Delete
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+
+                            <button
+                              type="button"
+                              aria-label="Like comment"
+                              onClick={() =>
+                                handleToggleCommentLike(detailPost.id, comment.id)
+                              }
+                              className="mt-1 shrink-0 text-neutral-400 transition hover:text-[var(--accent)]"
+                            >
+                              <Heart
+                                className={`h-3.5 w-3.5 ${
+                                  comment.liked
+                                    ? "fill-[var(--accent)] text-[var(--accent)]"
+                                    : ""
+                                }`}
+                              />
+                            </button>
+                          </div>
+
+                          {/* Instagram "—— View replies (N)" Thread */}
+                          {replies.length > 0 && (
+                            <div className="pl-11 space-y-2.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedReplies((prev) => ({
+                                    ...prev,
+                                    [comment.id]: !isExpanded,
+                                  }))
+                                }
+                                className="flex items-center gap-2.5 text-[11px] font-semibold text-neutral-400 hover:text-neutral-200"
+                              >
+                                <span className="h-px w-6 bg-white/25" />
+                                {isExpanded
+                                  ? "Hide replies"
+                                  : `View replies (${replies.length})`}
+                              </button>
+
+                              {isExpanded &&
+                                replies.map((reply) => (
+                                  <div
+                                    key={reply.id}
+                                    className="group flex items-start justify-between gap-2"
+                                  >
+                                    <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                                      <Link
+                                        href={`/profile?handle=${encodeURIComponent(reply.user)}`}
+                                        onClick={() => setDetailPostId(null)}
+                                        className="shrink-0"
+                                      >
+                                        {reply.avatar ? (
+                                          <img
+                                            src={reply.avatar}
+                                            alt={reply.user}
+                                            className="h-6 w-6 rounded-full object-cover"
+                                          />
+                                        ) : (
+                                          <span className="flex h-6 w-6 items-center justify-center rounded-full bg-white/10 font-mono text-[9px] text-white">
+                                            {reply.user.replace("@", "").slice(0, 2).toUpperCase()}
+                                          </span>
+                                        )}
+                                      </Link>
+                                      <div className="min-w-0 flex-1 text-xs">
+                                        <p className="leading-relaxed text-neutral-200">
+                                          <Link
+                                            href={`/profile?handle=${encodeURIComponent(reply.user)}`}
+                                            onClick={() => setDetailPostId(null)}
+                                            className="mr-1.5 font-semibold text-white hover:underline"
+                                          >
+                                            {reply.user}
+                                          </Link>
+                                          {reply.text}
+                                        </p>
+                                        <div className="mt-1 flex items-center gap-3 text-[11px] text-neutral-400">
+                                          <span>
+                                            {formatAge(reply.createdAt, nowTs) || "now"}
+                                          </span>
+                                          {(reply.likes ?? 0) > 0 && (
+                                            <span className="font-semibold">
+                                              {reply.likes} like{reply.likes === 1 ? "" : "s"}
+                                            </span>
+                                          )}
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setReplyTarget({
+                                                parentId: comment.id,
+                                                handle: reply.user,
+                                              });
+                                              modalInputRef.current?.focus();
+                                            }}
+                                            className="font-semibold hover:text-white"
+                                          >
+                                            Reply
+                                          </button>
+                                          {(reply.canDelete || detailPost.isMine) && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                handleDeleteComment(detailPost.id, reply.id)
+                                              }
+                                              className="opacity-0 transition hover:text-red-300 group-hover:opacity-100"
+                                            >
+                                              Delete
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      aria-label="Like reply"
+                                      onClick={() =>
+                                        handleToggleCommentLike(detailPost.id, reply.id)
+                                      }
+                                      className="mt-1 shrink-0 text-neutral-400 hover:text-[var(--accent)]"
+                                    >
+                                      <Heart
+                                        className={`h-3 w-3 ${
+                                          reply.liked
+                                            ? "fill-[var(--accent)] text-[var(--accent)]"
+                                            : ""
+                                        }`}
+                                      />
+                                    </button>
+                                  </div>
+                                ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                )}
+              </div>
+
+              {/* Sticky Footer: Actions + Likes + Reply Bar + Add Comment */}
+              <div className="border-t border-white/10 bg-[#0b0d12]">
+                <div className="space-y-1.5 px-4 py-3">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-4">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleLike(detailPost.id)}
+                        className={
+                          detailPost.liked ? "text-[var(--accent)]" : "text-neutral-200 hover:text-white"
+                        }
+                      >
+                        <Heart
+                          className={`h-5 w-5 ${detailPost.liked ? "fill-current" : ""}`}
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => modalInputRef.current?.focus()}
+                        className="text-neutral-200 hover:text-white"
+                      >
+                        <MessageCircle className="h-5 w-5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSharePost(detailPost)}
+                        className="text-neutral-200 hover:text-white"
+                      >
+                        <Send className="h-5 w-5" />
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleSave(detailPost.id)}
+                      className={
+                        detailPost.saved ? "text-[var(--accent)]" : "text-neutral-200 hover:text-white"
+                      }
+                    >
+                      <Bookmark
+                        className={`h-5 w-5 ${detailPost.saved ? "fill-current" : ""}`}
+                      />
+                    </button>
+                  </div>
+                  <p className="text-xs font-semibold text-white">
+                    {detailPost.likes} like{detailPost.likes === 1 ? "" : "s"}
+                  </p>
+                </div>
+
+                {replyTarget && (
+                  <div className="flex items-center justify-between border-t border-white/10 bg-white/[0.04] px-4 py-1.5 text-[11px] text-neutral-300">
+                    <span>
+                      Replying to <strong className="text-white">{replyTarget.handle}</strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setReplyTarget(null)}
+                      className="text-neutral-400 hover:text-white"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {detailPost.allowComments === "none" && !detailPost.isMine ? (
+                  <p className="border-t border-white/10 px-4 py-3 text-xs text-neutral-500">
+                    Comments are turned off for this post.
+                  </p>
+                ) : (
+                  <div className="flex items-center gap-2 border-t border-white/10 px-4 py-3">
+                    <input
+                      ref={modalInputRef}
+                      value={modalCommentDraft}
+                      onChange={(e) => setModalCommentDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") handleModalComment();
+                      }}
+                      placeholder={
+                        replyTarget
+                          ? `Reply to ${replyTarget.handle}...`
+                          : "Add a comment..."
+                      }
+                      className="flex-1 bg-transparent text-xs text-white outline-none placeholder:text-neutral-500"
+                    />
+                    <button
+                      type="button"
+                      disabled={!modalCommentDraft.trim()}
+                      onClick={handleModalComment}
+                      className="text-xs font-semibold text-[var(--accent)] disabled:opacity-40"
+                    >
+                      Post
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* SHARE POST MODAL */}
       <Modal
         open={Boolean(sharePost)}
@@ -735,7 +1327,7 @@ export default function HomeFeedPage() {
         )}
       </Modal>
 
-      {/* FULL-SCREEN INTERACTIVE STORY VIEWER */}
+      {/* FULL-SCREEN INTERACTIVE STORY VIEWER (PHOTOS & VIDEOS!) */}
       {activeGroup && activeStory && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/90 p-4 backdrop-blur-sm"
@@ -789,6 +1381,16 @@ export default function HomeFeedPage() {
                 </div>
               </Link>
               <div className="flex items-center gap-1.5">
+                {activeStory.mediaKind === "video" && (
+                  <button
+                    type="button"
+                    onClick={() => setStoryMuted((m) => !m)}
+                    aria-label={storyMuted ? "Unmute story" : "Mute story"}
+                    className="rounded-full bg-black/50 p-1.5 text-white"
+                  >
+                    {storyMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+                  </button>
+                )}
                 {activeGroup.userId === me?.id && (
                   <button
                     type="button"
@@ -810,12 +1412,24 @@ export default function HomeFeedPage() {
               </div>
             </div>
 
-            <img
-              src={activeStory.imageUrl}
-              alt={activeStory.caption}
-              className="h-full w-full object-cover"
-            />
-            <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-black/50" />
+            {activeStory.mediaKind === "video" ? (
+              <video
+                key={activeStory.id}
+                src={activeStory.imageUrl}
+                autoPlay
+                muted={storyMuted}
+                playsInline
+                onEnded={goNextStory}
+                className="h-full w-full object-cover"
+              />
+            ) : (
+              <img
+                src={activeStory.imageUrl}
+                alt={activeStory.caption}
+                className="h-full w-full object-cover"
+              />
+            )}
+            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-black/50" />
 
             {activeStory.caption && (
               <p className="absolute bottom-6 left-5 right-5 z-20 text-sm text-white">
@@ -838,7 +1452,7 @@ export default function HomeFeedPage() {
         </div>
       )}
 
-      {/* POST YOUR 24H STORY MODAL */}
+      {/* POST YOUR 24H STORY MODAL (DIRECT PHOTO OR VIDEO FILE UPLOAD!) */}
       <Modal
         open={addStoryOpen}
         title="Add to your 24h Story"
@@ -850,30 +1464,51 @@ export default function HomeFeedPage() {
               {storyNotice}
             </p>
           )}
-          {storyImg ? (
+          {storyMediaUrl ? (
             <div className="relative aspect-[3/4] max-h-72 overflow-hidden rounded-2xl bg-black">
-              <img src={storyImg} alt="Story preview" className="h-full w-full object-cover" />
+              {storyMediaKind === "video" ? (
+                <video
+                  src={storyMediaUrl}
+                  controls
+                  playsInline
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <img
+                  src={storyMediaUrl}
+                  alt="Story preview"
+                  className="h-full w-full object-cover"
+                />
+              )}
               <button
                 type="button"
-                onClick={() => setStoryImg("")}
+                onClick={() => setStoryMediaUrl("")}
                 className="absolute right-2.5 top-2.5 rounded-full bg-black/75 p-1.5 text-white"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
           ) : (
-            <label className="flex h-48 cursor-pointer flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-white/25 bg-white/5 text-center hover:border-[var(--accent)]">
-              <ImagePlus className="h-9 w-9 text-neutral-300" />
+            <label className="flex h-48 cursor-pointer flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-white/25 bg-white/5 p-4 text-center transition hover:border-[var(--accent)]">
+              <div className="flex items-center gap-2 text-neutral-300">
+                <ImagePlus className="h-9 w-9" />
+                <Video className="h-9 w-9" />
+              </div>
+              <span className="text-xs text-neutral-300">
+                {storyUploading
+                  ? "Uploading media..."
+                  : "Upload a Photo (up to 10 MB) or Video (up to 50 MB) from your computer"}
+              </span>
               <span
                 className="flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-[#0b0c10]"
                 style={{ backgroundColor: "var(--accent)" }}
               >
                 <Upload className="h-3.5 w-3.5" />
-                Upload Story Photo
+                Select Photo or Video
               </span>
               <input
                 type="file"
-                accept="image/jpeg,image/png,image/webp"
+                accept="image/jpeg,image/png,image/webp,video/mp4,video/webm,video/quicktime"
                 onChange={handleStoryFile}
                 className="hidden"
               />
@@ -888,11 +1523,19 @@ export default function HomeFeedPage() {
           />
           <button
             type="button"
+            disabled={storyUploading || !storyMediaUrl}
             onClick={publishStory}
-            className="w-full rounded-full py-2.5 text-sm font-semibold text-[#0b0c10]"
+            className="w-full rounded-full py-2.5 text-sm font-semibold text-[#0b0c10] disabled:opacity-45"
             style={{ backgroundColor: "var(--accent)" }}
           >
-            Share to Story
+            {storyMediaKind === "video" ? (
+              <span className="inline-flex items-center gap-1.5">
+                <Play className="h-3.5 w-3.5 fill-current" />
+                Share Video Story
+              </span>
+            ) : (
+              "Share to Story"
+            )}
           </button>
         </div>
       </Modal>

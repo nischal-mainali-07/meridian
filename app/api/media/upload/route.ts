@@ -7,11 +7,12 @@ import { UPLOAD_DIR } from "@/services/database-auth/local-db";
 import { checkRateLimit } from "@/services/database-auth/rate-limit";
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_AUDIO_BYTES = 20 * 1024 * 1024; // 20 MB
 const MAX_VIDEO_BYTES = 50 * 1024 * 1024; // 50 MB
 
 interface DetectedMedia {
   ext: string;
-  kind: "image" | "video";
+  kind: "image" | "video" | "audio";
 }
 
 /** Validates actual file magic-byte signatures rather than trusting spoofable client MIME headers. */
@@ -47,6 +48,15 @@ function detectMediaMagicBytes(header: Uint8Array): DetectedMedia | null {
     const fourCC = String.fromCharCode(header[8], header[9], header[10], header[11]);
     if (fourCC === "WEBP") return { ext: "webp", kind: "image" };
     if (fourCC === "AVI ") return { ext: "avi", kind: "video" };
+    if (fourCC === "WAVE") return { ext: "wav", kind: "audio" };
+  }
+
+  // MP3: "ID3" tag or MPEG audio frame sync (FF FB / FF F3 / FF F2 / FF FA)
+  if (
+    (header[0] === 0x49 && header[1] === 0x44 && header[2] === 0x33) ||
+    (header[0] === 0xff && (header[1] & 0xe0) === 0xe0)
+  ) {
+    return { ext: "mp3", kind: "audio" };
   }
 
   // EBML container: WebM / Matroska (1A 45 DF A3)
@@ -83,6 +93,9 @@ function detectMediaMagicBytes(header: Uint8Array): DetectedMedia | null {
     }
     if (brand === "qt  ") {
       return { ext: "mov", kind: "video" };
+    }
+    if (brand === "m4a ") {
+      return { ext: "m4a", kind: "audio" };
     }
     if (brand.startsWith("m4v")) {
       return { ext: "m4v", kind: "video" };
@@ -152,7 +165,12 @@ export async function POST(request: Request) {
       );
     }
 
-    const maxBytes = detected.kind === "video" ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
+    const maxBytes =
+      detected.kind === "video"
+        ? MAX_VIDEO_BYTES
+        : detected.kind === "audio"
+        ? MAX_AUDIO_BYTES
+        : MAX_IMAGE_BYTES;
     if (file.size > maxBytes) {
       await reader.cancel().catch(() => {});
       return NextResponse.json(
@@ -161,6 +179,8 @@ export async function POST(request: Request) {
           message:
             detected.kind === "video"
               ? "Videos must be 50 MB or smaller."
+              : detected.kind === "audio"
+              ? "Audio files must be 20 MB or smaller."
               : "Photos must be 10 MB or smaller.",
         },
         { status: 413 }

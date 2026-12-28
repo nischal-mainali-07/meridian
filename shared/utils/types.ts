@@ -1,12 +1,16 @@
 export type ViewMode = "owner" | "visitor";
 export type LayoutMode = "fixed" | "messy";
 export type DriftTheme = "calm" | "water" | "desert" | "snow";
+export type MediaKind = "image" | "video";
+export type TrackEmbedKind = "track" | "playlist" | "album" | "audio";
 
 export interface Track {
   id: string;
   title: string;
   artist: string;
   spotifyId?: string;
+  embedKind?: TrackEmbedKind;
+  audioUrl?: string;
   previewUrl?: string;
 }
 
@@ -43,6 +47,7 @@ export interface StoryHighlight {
   id: string;
   label: string;
   imageUrl: string;
+  mediaKind?: MediaKind;
   caption: string;
 }
 

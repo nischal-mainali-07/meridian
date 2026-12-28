@@ -1,7 +1,12 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/services/database-auth/auth";
-import { createNotification, getDb, runInTransaction } from "@/services/database-auth/local-db";
+import {
+  createNotification,
+  getDb,
+  isBlockedBetween,
+  runInTransaction,
+} from "@/services/database-auth/local-db";
 import { sanitizeText } from "@/shared/utils/security";
 
 interface ChannelRow {
@@ -356,6 +361,36 @@ export async function POST(request: Request) {
             { status: 400 }
           );
         }
+        if (isBlockedBetween(db, session.id, peer.id)) {
+          return NextResponse.json(
+            { ok: false, message: "Cannot start a conversation with this account." },
+            { status: 403 }
+          );
+        }
+
+        const peerSettings = db
+          .prepare("SELECT COALESCE(allow_messages, 'everyone') AS allow_messages FROM user_settings WHERE user_id = ?")
+          .get(peer.id) as { allow_messages: string } | undefined;
+        const dmPolicy = peerSettings?.allow_messages ?? "everyone";
+        if (dmPolicy === "mutuals" && !isMutualFollow(db, session.id, peer.id)) {
+          return NextResponse.json(
+            { ok: false, message: `${peer.handle} only accepts messages from mutual followers.` },
+            { status: 403 }
+          );
+        }
+        if (dmPolicy === "followers") {
+          const iFollowPeer = Boolean(
+            db
+              .prepare("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?")
+              .get(session.id, peer.id)
+          );
+          if (!iFollowPeer) {
+            return NextResponse.json(
+              { ok: false, message: `Follow ${peer.handle} first to send a message.` },
+              { status: 403 }
+            );
+          }
+        }
 
         const existing = db
           .prepare(
@@ -424,6 +459,15 @@ export async function POST(request: Request) {
         { ok: false, message: "Forbidden: you are not a member of this conversation." },
         { status: 403 }
       );
+    }
+    if (ch.kind === "dm") {
+      const otherPeer = ch.peer_a_id === session.id ? ch.peer_b_id : ch.peer_a_id;
+      if (otherPeer && isBlockedBetween(db, session.id, otherPeer)) {
+        return NextResponse.json(
+          { ok: false, message: "You cannot message a blocked account." },
+          { status: 403 }
+        );
+      }
     }
 
     const id = `m-${crypto.randomUUID()}`;

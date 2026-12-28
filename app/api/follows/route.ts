@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/services/database-auth/auth";
-import { createNotification, getDb } from "@/services/database-auth/local-db";
+import { createNotification, getDb, isBlockedBetween } from "@/services/database-auth/local-db";
 
 export async function GET() {
   const session = await getSessionUser();
@@ -18,10 +18,15 @@ export async function GET() {
               EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = u.id) AS isFollowing
        FROM users u
        WHERE u.id != ?
+         AND NOT EXISTS (
+           SELECT 1 FROM blocked_users bu
+           WHERE (bu.blocker_id = ? AND bu.blocked_id = u.id)
+              OR (bu.blocker_id = u.id AND bu.blocked_id = ?)
+         )
        ORDER BY followers DESC, u.created_at DESC
        LIMIT 15`
     )
-    .all(myId, myId)
+    .all(myId, myId, myId, myId)
     .map((u) => ({
       ...(u as Record<string, unknown>),
       isFollowing: Boolean((u as Record<string, unknown>).isFollowing),
@@ -51,6 +56,9 @@ export async function POST(request: Request) {
 
     if (!target || target.id === session.id) {
       return NextResponse.json({ ok: false, message: "Invalid target user." }, { status: 400 });
+    }
+    if (isBlockedBetween(db, session.id, target.id)) {
+      return NextResponse.json({ ok: false, message: "Cannot follow this account." }, { status: 403 });
     }
 
     const existing = db

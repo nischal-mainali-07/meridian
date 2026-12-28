@@ -20,19 +20,31 @@ export async function GET(request: Request) {
         .prepare(
           `SELECT id, name, handle, role, avatar_url AS avatarUrl
            FROM users
-           WHERE lower(name) LIKE lower(?) ESCAPE '\\'
-              OR lower(handle) LIKE lower(?) ESCAPE '\\'
-              OR lower(bio) LIKE lower(?) ESCAPE '\\'
+           WHERE NOT EXISTS (
+                   SELECT 1 FROM blocked_users bu
+                   WHERE (bu.blocker_id = ? AND bu.blocked_id = users.id)
+                      OR (bu.blocker_id = users.id AND bu.blocked_id = ?)
+                 )
+             AND (
+                   lower(name) LIKE lower(?) ESCAPE '\\'
+                OR lower(handle) LIKE lower(?) ESCAPE '\\'
+                OR lower(bio) LIKE lower(?) ESCAPE '\\'
+                 )
            ORDER BY name ASC LIMIT 12`
         )
-        .all(pattern, pattern, pattern)
+        .all(uid, uid, pattern, pattern, pattern)
     : db
         .prepare(
           `SELECT id, name, handle, role, avatar_url AS avatarUrl
            FROM users
+           WHERE NOT EXISTS (
+             SELECT 1 FROM blocked_users bu
+             WHERE (bu.blocker_id = ? AND bu.blocked_id = users.id)
+                OR (bu.blocker_id = users.id AND bu.blocked_id = ?)
+           )
            ORDER BY created_at DESC LIMIT 12`
         )
-        .all();
+        .all(uid, uid);
 
   const items = rawQ
     ? db

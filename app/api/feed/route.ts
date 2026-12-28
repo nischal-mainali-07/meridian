@@ -5,6 +5,7 @@ import {
   cleanupOrphanedMediaFile,
   createNotification,
   getDb,
+  isBlockedBetween,
 } from "@/services/database-auth/local-db";
 import { sanitizeImageUrl, sanitizeText } from "@/shared/utils/security";
 
@@ -22,19 +23,27 @@ export async function GET() {
       `SELECT fp.*,
               u.name AS live_name,
               u.avatar_url AS live_avatar,
+              COALESCE(us.allow_comments, 'everyone') AS allow_comments,
               (SELECT COUNT(*) FROM post_likes pl WHERE pl.post_id = fp.id) AS likes_count
        FROM feed_posts fp
        LEFT JOIN users u ON u.id = fp.author_id
        LEFT JOIN user_settings us ON us.user_id = fp.author_id
-       WHERE fp.author_id = ?
-          OR COALESCE(us.private_profile, 0) = 0
-          OR EXISTS (
-            SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = fp.author_id
-          )
+       WHERE NOT EXISTS (
+               SELECT 1 FROM blocked_users bu
+               WHERE (bu.blocker_id = ? AND bu.blocked_id = fp.author_id)
+                  OR (bu.blocker_id = fp.author_id AND bu.blocked_id = ?)
+             )
+         AND (
+               fp.author_id = ?
+               OR COALESCE(us.private_profile, 0) = 0
+               OR EXISTS (
+                 SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = fp.author_id
+               )
+             )
        ORDER BY fp.created_at DESC
        LIMIT 60`
     )
-    .all(uid, uid) as Array<Record<string, unknown>>;
+    .all(uid, uid, uid, uid) as Array<Record<string, unknown>>;
 
   if (posts.length === 0) {
     return NextResponse.json({ ok: true, posts: [] });
@@ -45,23 +54,60 @@ export async function GET() {
 
   const comments = db
     .prepare(
-      `SELECT id, post_id, author_handle AS user, body AS text
-       FROM feed_comments
-       WHERE post_id IN (${placeholders})
-       ORDER BY created_at ASC`
+      `SELECT fc.id,
+              fc.post_id,
+              fc.parent_id AS parentId,
+              fc.author_handle AS user,
+              fc.body AS text,
+              fc.created_at AS createdAt,
+              u.avatar_url AS avatar,
+              (SELECT COUNT(*) FROM feed_comment_likes cl WHERE cl.comment_id = fc.id) AS likesCount,
+              EXISTS (
+                SELECT 1 FROM feed_comment_likes cl WHERE cl.comment_id = fc.id AND cl.user_id = ?
+              ) AS likedByMe
+       FROM feed_comments fc
+       LEFT JOIN users u ON lower(u.handle) = lower(fc.author_handle)
+       WHERE fc.post_id IN (${placeholders})
+       ORDER BY fc.created_at ASC`
     )
-    .all(...postIds) as Array<{ id: string; post_id: string; user: string; text: string }>;
+    .all(uid, ...postIds) as Array<{
+    id: string;
+    post_id: string;
+    parentId: string | null;
+    user: string;
+    text: string;
+    createdAt: number;
+    avatar: string | null;
+    likesCount: number;
+    likedByMe: number;
+  }>;
 
   const commentsByPost = new Map<
     string,
-    Array<{ id: string; user: string; text: string; canDelete: boolean }>
+    Array<{
+      id: string;
+      parentId: string | null;
+      user: string;
+      avatar: string | null;
+      text: string;
+      createdAt: number;
+      likes: number;
+      liked: boolean;
+      canDelete: boolean;
+    }>
   >();
+
   for (const c of comments) {
     const list = commentsByPost.get(c.post_id) ?? [];
     list.push({
       id: c.id,
+      parentId: c.parentId ?? null,
       user: c.user,
+      avatar: c.avatar ?? null,
       text: c.text,
+      createdAt: c.createdAt,
+      likes: Number(c.likesCount ?? 0),
+      liked: Boolean(c.likedByMe),
       canDelete: c.user.toLowerCase() === session.handle.toLowerCase(),
     });
     commentsByPost.set(c.post_id, list);
@@ -108,6 +154,8 @@ export async function GET() {
       location: p.location,
       imageUrl: p.image_url,
       caption: p.caption,
+      createdAt: Number(p.created_at ?? Date.now()),
+      allowComments: String(p.allow_comments ?? "everyone"),
       likes: Number(p.likes_count ?? 0),
       liked: likedIds.has(pid),
       saved: savedIds.has(pid),
@@ -133,9 +181,17 @@ export async function POST(request: Request) {
 
   try {
     const body = (await request.json()) as {
-      action?: "create" | "like" | "save" | "comment" | "deleteComment" | "delete";
+      action?:
+        | "create"
+        | "like"
+        | "save"
+        | "comment"
+        | "likeComment"
+        | "deleteComment"
+        | "delete";
       postId?: string;
       commentId?: string;
+      parentId?: string | null;
       caption?: string;
       location?: string;
       album?: string;
@@ -148,6 +204,9 @@ export async function POST(request: Request) {
         .prepare("SELECT author_id, caption FROM feed_posts WHERE id = ?")
         .get(body.postId) as { author_id: string; caption: string } | undefined;
       if (!post) return NextResponse.json({ ok: false }, { status: 404 });
+      if (isBlockedBetween(db, session.id, post.author_id)) {
+        return NextResponse.json({ ok: false }, { status: 403 });
+      }
 
       const existing = db
         .prepare("SELECT 1 FROM post_likes WHERE post_id = ? AND user_id = ?")
@@ -211,13 +270,56 @@ export async function POST(request: Request) {
         .get(body.postId) as { author_id: string } | undefined;
       if (!post) return NextResponse.json({ ok: false }, { status: 404 });
 
+      if (isBlockedBetween(db, session.id, post.author_id)) {
+        return NextResponse.json({ ok: false, message: "Action unavailable." }, { status: 403 });
+      }
+
+      // Enforce author's comment privacy setting
+      if (post.author_id !== session.id) {
+        const setting = db
+          .prepare("SELECT COALESCE(allow_comments, 'everyone') AS allow_comments FROM user_settings WHERE user_id = ?")
+          .get(post.author_id) as { allow_comments: string } | undefined;
+        const policy = setting?.allow_comments ?? "everyone";
+        if (policy === "none") {
+          return NextResponse.json(
+            { ok: false, message: "Comments are turned off for this creator's posts." },
+            { status: 403 }
+          );
+        }
+        if (policy === "followers") {
+          const isFollower = Boolean(
+            db
+              .prepare("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?")
+              .get(session.id, post.author_id)
+          );
+          if (!isFollower) {
+            return NextResponse.json(
+              { ok: false, message: "Only followers can comment on this post." },
+              { status: 403 }
+            );
+          }
+        }
+      }
+
       const text = sanitizeText(body.comment ?? "", 240);
       if (!text) return NextResponse.json({ ok: false }, { status: 400 });
 
+      let resolvedParentId: string | null = null;
+      if (body.parentId) {
+        const parentRow = db
+          .prepare("SELECT id, parent_id FROM feed_comments WHERE id = ? AND post_id = ?")
+          .get(body.parentId, body.postId) as { id: string; parent_id: string | null } | undefined;
+        if (parentRow) {
+          // Keep reply nesting clean 2-level thread like Instagram
+          resolvedParentId = parentRow.parent_id ?? parentRow.id;
+        }
+      }
+
       const id = `c-${crypto.randomUUID()}`;
+      const now = Date.now();
       db.prepare(
-        "INSERT INTO feed_comments (id, post_id, author_handle, body, created_at) VALUES (?, ?, ?, ?, ?)"
-      ).run(id, body.postId, session.handle, text, Date.now());
+        "INSERT INTO feed_comments (id, post_id, parent_id, author_id, author_handle, body, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+      ).run(id, body.postId, resolvedParentId, session.id, session.handle, text, now);
 
       createNotification(
         db,
@@ -225,17 +327,68 @@ export async function POST(request: Request) {
         session.id,
         session.handle,
         "comments",
-        `commented: ${text.slice(0, 48)}`,
+        resolvedParentId ? `replied: ${text.slice(0, 48)}` : `commented: ${text.slice(0, 48)}`,
         `/home#post-${encodeURIComponent(body.postId)}`
       );
 
       return NextResponse.json({
         ok: true,
-        id,
-        user: session.handle,
-        text,
-        canDelete: true,
+        comment: {
+          id,
+          parentId: resolvedParentId,
+          user: session.handle,
+          avatar: session.avatarUrl,
+          text,
+          createdAt: now,
+          likes: 0,
+          liked: false,
+          canDelete: true,
+        },
       });
+    }
+
+    if (body.action === "likeComment" && body.commentId) {
+      const comment = db
+        .prepare("SELECT id, post_id, author_id, body FROM feed_comments WHERE id = ?")
+        .get(body.commentId) as
+        | { id: string; post_id: string; author_id: string; body: string }
+        | undefined;
+      if (!comment) return NextResponse.json({ ok: false }, { status: 404 });
+
+      const existing = db
+        .prepare("SELECT 1 FROM feed_comment_likes WHERE comment_id = ? AND user_id = ?")
+        .get(body.commentId, session.id);
+
+      let liked = false;
+      if (existing) {
+        db.prepare(
+          "DELETE FROM feed_comment_likes WHERE comment_id = ? AND user_id = ?"
+        ).run(body.commentId, session.id);
+      } else {
+        db.prepare(
+          "INSERT INTO feed_comment_likes (comment_id, user_id, created_at) VALUES (?, ?, ?)"
+        ).run(body.commentId, session.id, Date.now());
+        liked = true;
+        if (comment.author_id) {
+          createNotification(
+            db,
+            comment.author_id,
+            session.id,
+            session.handle,
+            "likes",
+            `liked your comment "${comment.body.slice(0, 24)}".`,
+            `/home#post-${encodeURIComponent(comment.post_id)}`
+          );
+        }
+      }
+
+      const likes = (
+        db
+          .prepare("SELECT COUNT(*) as c FROM feed_comment_likes WHERE comment_id = ?")
+          .get(body.commentId) as { c: number }
+      ).c;
+
+      return NextResponse.json({ ok: true, liked, likes });
     }
 
     if (body.action === "deleteComment" && body.commentId) {
@@ -256,7 +409,10 @@ export async function POST(request: Request) {
       ) {
         return NextResponse.json({ ok: false }, { status: 403 });
       }
-      db.prepare("DELETE FROM feed_comments WHERE id = ?").run(body.commentId);
+      db.prepare("DELETE FROM feed_comments WHERE id = ? OR parent_id = ?").run(
+        body.commentId,
+        body.commentId
+      );
       return NextResponse.json({ ok: true });
     }
 

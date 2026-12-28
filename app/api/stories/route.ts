@@ -6,6 +6,14 @@ import { sanitizeImageUrl, sanitizeText } from "@/shared/utils/security";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+function sanitizeStoryMediaUrl(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.startsWith("/api/media/")) {
+    return /^\/api\/media\/[a-zA-Z0-9._-]+$/.test(trimmed) ? trimmed : "";
+  }
+  return sanitizeImageUrl(trimmed);
+}
+
 function purgeExpiredStories(db: ReturnType<typeof getDb>, now: number) {
   const expired = db
     .prepare("SELECT id, image_url FROM stories WHERE expires_at <= ?")
@@ -31,12 +39,18 @@ export async function GET() {
   const uid = session.id;
   const rows = db
     .prepare(
-      `SELECT s.id, s.image_url AS imageUrl, s.caption, s.created_at AS createdAt, s.expires_at AS expiresAt,
+      `SELECT s.id, s.image_url AS imageUrl, COALESCE(s.media_kind, 'image') AS mediaKind,
+              s.caption, s.created_at AS createdAt, s.expires_at AS expiresAt,
               u.id AS userId, u.name, u.handle, u.avatar_url AS avatarUrl
        FROM stories s
        JOIN users u ON u.id = s.owner_id
        LEFT JOIN user_settings us ON us.user_id = s.owner_id
        WHERE s.expires_at > ?
+         AND NOT EXISTS (
+           SELECT 1 FROM blocked_users bu
+           WHERE (bu.blocker_id = ? AND bu.blocked_id = s.owner_id)
+              OR (bu.blocker_id = s.owner_id AND bu.blocked_id = ?)
+         )
          AND (
            s.owner_id = ?
            OR COALESCE(us.private_profile, 0) = 0
@@ -46,9 +60,10 @@ export async function GET() {
          )
        ORDER BY CASE WHEN s.owner_id = ? THEN 0 ELSE 1 END, s.created_at ASC`
     )
-    .all(now, uid, uid, uid) as Array<{
+    .all(now, uid, uid, uid, uid, uid) as Array<{
     id: string;
     imageUrl: string;
+    mediaKind: "image" | "video";
     caption: string;
     createdAt: number;
     expiresAt: number;
@@ -68,6 +83,7 @@ export async function GET() {
       items: Array<{
         id: string;
         imageUrl: string;
+        mediaKind: "image" | "video";
         caption: string;
         createdAt: number;
         expiresAt: number;
@@ -88,6 +104,7 @@ export async function GET() {
     byUser.get(r.userId)!.items.push({
       id: r.id,
       imageUrl: r.imageUrl,
+      mediaKind: r.mediaKind === "video" ? "video" : "image",
       caption: r.caption,
       createdAt: r.createdAt,
       expiresAt: r.expiresAt,
@@ -106,20 +123,33 @@ export async function POST(request: Request) {
     );
   }
   try {
-    const body = (await request.json()) as { imageUrl?: string; caption?: string };
-    const imageUrl = sanitizeImageUrl(body.imageUrl ?? "");
-    if (!imageUrl) {
+    const body = (await request.json()) as {
+      imageUrl?: string;
+      mediaKind?: "image" | "video";
+      caption?: string;
+    };
+    const mediaUrl = sanitizeStoryMediaUrl(body.imageUrl ?? "");
+    if (!mediaUrl) {
       return NextResponse.json(
-        { ok: false, message: "Upload or select a story image first." },
+        { ok: false, message: "Upload a photo or video from your computer first." },
         { status: 400 }
       );
     }
+    const mediaKind = body.mediaKind === "video" ? "video" : "image";
     const db = getDb();
     const id = `st-${crypto.randomUUID()}`;
     const now = Date.now();
     db.prepare(
-      "INSERT INTO stories (id, owner_id, image_url, caption, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)"
-    ).run(id, session.id, imageUrl, sanitizeText(body.caption ?? "", 140), now, now + DAY_MS);
+      "INSERT INTO stories (id, owner_id, image_url, media_kind, caption, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    ).run(
+      id,
+      session.id,
+      mediaUrl,
+      mediaKind,
+      sanitizeText(body.caption ?? "", 140),
+      now,
+      now + DAY_MS
+    );
 
     return NextResponse.json({ ok: true, id });
   } catch {

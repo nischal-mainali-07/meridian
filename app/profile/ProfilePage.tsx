@@ -9,9 +9,23 @@ import {
   type ChangeEvent,
 } from "react";
 import { useRouter } from "next/navigation";
-import { Lock, MessageSquare, Plus, Trash2, Upload, UserPlus } from "lucide-react";
+import {
+  Ban,
+  ImagePlus,
+  ListMusic,
+  Lock,
+  MessageSquare,
+  Music,
+  Plus,
+  Trash2,
+  Upload,
+  UserPlus,
+  Video,
+  X,
+} from "lucide-react";
 import { AppShell } from "@/shared/components/AppShell";
 import { useMoodTheme } from "@/shared/context/ThemeContext";
+import { useMusicPlayer } from "@/shared/context/MusicContext";
 import { PrivacyShield } from "@/shared/components/PrivacyShield";
 import { Modal } from "@/shared/components/Modal";
 import {
@@ -26,15 +40,17 @@ import type {
   Album,
   DriftTheme,
   LayoutMode,
+  MediaKind,
   Postcard,
   ProfileInfo,
   ProfileNote,
   StoryHighlight,
   Track,
+  TrackEmbedKind,
   ViewMode,
   VisionPhoto,
 } from "@/shared/utils/types";
-import { extractSpotifyTrackId } from "@/services/spotify/spotify-helper";
+import { parseSpotifyUrl } from "@/services/spotify/spotify-helper";
 import { COLOR_SWATCHES } from "@/app/profile/theme/presets";
 import { ProfileHero } from "./components/ProfileHero";
 import { PostcardDeck } from "./components/PostcardDeck";
@@ -85,6 +101,7 @@ function uid(prefix: string): string {
 export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
   const router = useRouter();
   const { setMoodTheme, restorePersistedTheme } = useMoodTheme();
+  const { playTrack, updateActivePlaylist } = useMusicPlayer();
 
   const [viewMode, setViewMode] = useState<ViewMode>("visitor");
   const [isFollowingProfile, setIsFollowingProfile] = useState(false);
@@ -95,7 +112,6 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
   const [activeCardIndex, setActiveCardIndex] = useState(0);
   const [tracks, setTracks] = useState<Track[]>([]);
   const [currentTrackId, setCurrentTrackId] = useState<string | null>(null);
-  const [isPlaying, setIsPlaying] = useState(false);
   const [note, setNote] = useState<ProfileNote | null>(null);
   const [highlights, setHighlights] = useState<StoryHighlight[]>([]);
   const [albums, setAlbums] = useState<Album[]>([]);
@@ -110,6 +126,7 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
   const [ownerId, setOwnerId] = useState<string | null>(null);
   const [isServerOwner, setIsServerOwner] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
+  const [uploadingMedia, setUploadingMedia] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
@@ -193,7 +210,6 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
           const loadedTracks = Array.isArray(d.tracks) ? d.tracks : [];
           setTracks(loadedTracks);
           setCurrentTrackId(loadedTracks[0]?.id ?? null);
-          setIsPlaying(false);
           setNote(d.note ?? null);
           setHighlights(Array.isArray(d.highlights) ? d.highlights : []);
           setAlbums(Array.isArray(d.albums) ? d.albums : []);
@@ -212,6 +228,13 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
       active = false;
     };
   }, [targetHandle, router]);
+
+  // Keep global playlist queue synced if owner edits tracks while listening
+  useEffect(() => {
+    if (hydrated && profile.handle) {
+      updateActivePlaylist(tracks, profile.handle);
+    }
+  }, [hydrated, tracks, profile.handle, updateActivePlaylist]);
 
   // Save changes to SQLite ONLY after the owner actually edits state (`isDirty === true`)
   useEffect(() => {
@@ -258,7 +281,7 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
     driftTheme,
   ]);
 
-  // Local form states (reset whenever a modal opens)
+  // Local form states
   const [formName, setFormName] = useState("");
   const [formBio, setFormBio] = useState("");
   const [formRole, setFormRole] = useState("");
@@ -266,17 +289,26 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
   const [formTitle, setFormTitle] = useState("");
   const [formLocation, setFormLocation] = useState("");
   const [formImage, setFormImage] = useState("");
+  const [formMediaKind, setFormMediaKind] = useState<MediaKind>("image");
   const [formColor, setFormColor] = useState("#eb6a52");
+
+  // Music & Playlist modal form states
   const [formTrackUrl, setFormTrackUrl] = useState("");
   const [formArtist, setFormArtist] = useState("");
+  const [formAudioUrl, setFormAudioUrl] = useState("");
+  const [formPlaylistUrl, setFormPlaylistUrl] = useState("");
+  const [formPlaylistTitle, setFormPlaylistTitle] = useState("");
+  const [resolvingMusic, setResolvingMusic] = useState(false);
+
+  // Note & Story modal states
   const [formNoteMode, setFormNoteMode] = useState<"note" | "story">("note");
+  const [formNoteTrackId, setFormNoteTrackId] = useState<string>("active");
   const [formAlbumId, setFormAlbumId] = useState("");
 
   const displayedPostcards = postcards.length > 0 ? postcards : [FALLBACK_POSTCARD];
   const safeCardIdx = Math.min(activeCardIndex, displayedPostcards.length - 1);
   const activeCard = displayedPostcards[safeCardIdx] ?? FALLBACK_POSTCARD;
 
-  // Apply mood color once real profile data has hydrated; persist to localStorage ONLY for owner
   useEffect(() => {
     if (!hydrated || postcards.length === 0) return;
     const card = postcards[Math.min(activeCardIndex, postcards.length - 1)];
@@ -344,27 +376,61 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
     [viewMode]
   );
 
-  const uploadImageFile = useCallback(
-    async (file: File): Promise<string | null> => {
-      if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
-        showToast("Please choose a JPG, PNG, or WebP image.");
+  const uploadMediaFile = useCallback(
+    async (
+      file: File,
+      allowedKinds: Array<"image" | "video" | "audio">
+    ): Promise<{ url: string; kind: "image" | "video" | "audio" } | null> => {
+      const isVid = file.type.startsWith("video/");
+      const isAud = file.type.startsWith("audio/");
+      const isImg = file.type.startsWith("image/");
+
+      if (
+        (isImg && !allowedKinds.includes("image")) ||
+        (isVid && !allowedKinds.includes("video")) ||
+        (isAud && !allowedKinds.includes("audio"))
+      ) {
+        showToast("Unsupported file format for this section.");
         return null;
       }
-      if (file.size > 10 * 1024 * 1024) {
-        showToast("Please keep images under 10 MB.");
+
+      const maxBytes = isVid
+        ? 50 * 1024 * 1024
+        : isAud
+        ? 20 * 1024 * 1024
+        : 10 * 1024 * 1024;
+      if (file.size > maxBytes) {
+        showToast(
+          isVid
+            ? "Videos must be 50 MB or smaller."
+            : isAud
+            ? "Audio files must be 20 MB or smaller."
+            : "Photos must be 10 MB or smaller."
+        );
         return null;
       }
+
+      setUploadingMedia(true);
       const form = new FormData();
       form.append("file", file);
       try {
         const res = await fetch("/api/media/upload", { method: "POST", body: form });
-        const data = (await res.json()) as { ok: boolean; url?: string; message?: string };
-        if (data.ok && data.url) return data.url;
-        showToast(data.message ?? "Upload failed. Please sign in as owner.");
+        const data = (await res.json()) as {
+          ok: boolean;
+          url?: string;
+          kind?: "image" | "video" | "audio";
+          message?: string;
+        };
+        if (data.ok && data.url && data.kind) {
+          return { url: data.url, kind: data.kind };
+        }
+        showToast(data.message ?? "Upload failed.");
         return null;
       } catch {
         showToast("Could not reach media upload server.");
         return null;
+      } finally {
+        setUploadingMedia(false);
       }
     },
     [showToast]
@@ -375,28 +441,83 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
       if (viewMode !== "owner") return;
       const file = e.target.files?.[0];
       if (!file) return;
-      uploadImageFile(file).then((url) => {
-        if (url) {
-          setProfile((prev) => ({ ...prev, avatarUrl: url }));
+      uploadMediaFile(file, ["image"]).then((res) => {
+        if (res) {
+          setProfile((prev) => ({ ...prev, avatarUrl: res.url }));
           setIsDirty(true);
           showToast("Avatar updated");
         }
       });
       e.target.value = "";
     },
-    [viewMode, uploadImageFile, showToast]
+    [viewMode, uploadMediaFile, showToast]
   );
 
-  const handleFilePick = (
+  const handleImagePick = (
     e: ChangeEvent<HTMLInputElement>,
     onDone: (url: string) => void
   ) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    uploadImageFile(file).then((url) => {
-      if (url) onDone(url);
+    uploadMediaFile(file, ["image"]).then((res) => {
+      if (res) onDone(res.url);
     });
     e.target.value = "";
+  };
+
+  const handleStoryMediaPick = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    uploadMediaFile(file, ["image", "video"]).then((res) => {
+      if (res && (res.kind === "image" || res.kind === "video")) {
+        setFormImage(res.url);
+        setFormMediaKind(res.kind);
+      }
+    });
+    e.target.value = "";
+  };
+
+  const handleAudioPick = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const guessedTitle = file.name.replace(/\.[^.]+$/, "").slice(0, 48);
+    uploadMediaFile(file, ["audio"]).then((res) => {
+      if (res && res.kind === "audio") {
+        setFormAudioUrl(res.url);
+        if (!formTitle.trim() && guessedTitle) setFormTitle(guessedTitle);
+      }
+    });
+    e.target.value = "";
+  };
+
+  // Auto-resolve Spotify track or playlist title via oEmbed when user pastes URL
+  const autoResolveSpotifyUrl = async (
+    rawUrl: string,
+    kind: "song" | "playlist"
+  ) => {
+    const parsed = parseSpotifyUrl(rawUrl);
+    if (!parsed) return;
+    setResolvingMusic(true);
+    try {
+      const res = await fetch(`/api/music/resolve?url=${encodeURIComponent(rawUrl)}`);
+      const d = (await res.json()) as {
+        ok: boolean;
+        title?: string;
+        artist?: string;
+      };
+      if (d.ok && d.title) {
+        if (kind === "song") {
+          setFormTitle((cur) => cur.trim() || d.title!);
+          setFormArtist((cur) => cur.trim() || d.artist || "Spotify");
+        } else {
+          setFormPlaylistTitle((cur) => cur.trim() || d.title!);
+        }
+      }
+    } catch {
+      // Ignore offline lookup error
+    } finally {
+      setResolvingMusic(false);
+    }
   };
 
   const openEditProfile = () => {
@@ -422,15 +543,20 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
     setFormTitle("");
     setFormArtist("");
     setFormTrackUrl("");
+    setFormAudioUrl("");
+    setFormPlaylistUrl("");
+    setFormPlaylistTitle("");
     setModal({ type: "addMusic" });
   };
 
-  const openAddNoteOrStory = () => {
+  const openAddNoteOrStory = (initialTab: "note" | "story" = "note") => {
     if (viewMode !== "owner") return;
-    setFormNoteMode("note");
+    setFormNoteMode(initialTab);
     setFormTitle("");
     setFormLocation("");
     setFormImage("");
+    setFormMediaKind("image");
+    setFormNoteTrackId("active");
     setModal({ type: "addNoteOrStory" });
   };
 
@@ -523,27 +649,81 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
 
   const saveMusic = () => {
     if (viewMode !== "owner") return;
-    const title = sanitizeText(formTitle, 48);
-    if (!title) return;
-    const newTrack: Track = {
-      id: uid("tr"),
-      title,
-      artist: sanitizeText(formArtist, 40) || "Spotify Track",
-      spotifyId: extractSpotifyTrackId(formTrackUrl) ?? undefined,
-    };
-    setTracks((prev) => [newTrack, ...prev]);
-    setCurrentTrackId(newTrack.id);
-    setIsPlaying(Boolean(newTrack.spotifyId));
+
+    const addedItems: Track[] = [];
+    const parsedPrimary = parseSpotifyUrl(formTrackUrl);
+    const hasPrimarySong =
+      Boolean(formTitle.trim()) || Boolean(parsedPrimary) || Boolean(formAudioUrl);
+
+    if (hasPrimarySong) {
+      const embedKind: TrackEmbedKind = formAudioUrl
+        ? "audio"
+        : parsedPrimary?.kind ?? "track";
+      const fallbackTitle =
+        embedKind === "playlist"
+          ? "Featured Playlist"
+          : embedKind === "album"
+          ? "Featured Album"
+          : "Featured Song";
+      addedItems.push({
+        id: uid("tr"),
+        title: sanitizeText(formTitle, 48) || fallbackTitle,
+        artist:
+          sanitizeText(formArtist, 40) ||
+          (embedKind === "playlist" ? "Spotify Playlist" : "Profile Audio"),
+        spotifyId: parsedPrimary?.id,
+        embedKind,
+        audioUrl: formAudioUrl || undefined,
+      });
+    }
+
+    const parsedPlaylist = parseSpotifyUrl(formPlaylistUrl);
+    if (parsedPlaylist) {
+      addedItems.push({
+        id: uid("tr"),
+        title: sanitizeText(formPlaylistTitle, 48) || "My Spotify Playlist",
+        artist:
+          parsedPlaylist.kind === "album" ? "Spotify Album" : "Spotify Playlist",
+        spotifyId: parsedPlaylist.id,
+        embedKind: parsedPlaylist.kind,
+      });
+    }
+
+    if (addedItems.length === 0) {
+      showToast("Add a song link/audio file or paste your Spotify playlist link.");
+      return;
+    }
+
+    const updatedTracks = [...addedItems, ...tracks];
+    setTracks(updatedTracks);
+    setCurrentTrackId(addedItems[0].id);
+    playTrack(addedItems[0], updatedTracks, profile.handle);
     setIsDirty(true);
     setModal(null);
+    showToast(
+      addedItems.length > 1
+        ? "Profile song & playlist added and playing!"
+        : "Added to profile & playlist!"
+    );
   };
 
   const saveNoteOrStory = () => {
     if (formNoteMode === "note") {
       const text = sanitizeText(formTitle, 80);
-      if (!text) return;
+      if (!text) {
+        showToast("Write a short 24h note first.");
+        return;
+      }
       const now = Date.now();
-      const matchedTrack = tracks.find((t) => t.id === currentTrackId) ?? tracks[0];
+      let matchedTrack: Track | undefined;
+      if (formNoteTrackId === "none") {
+        matchedTrack = undefined;
+      } else if (formNoteTrackId === "active") {
+        matchedTrack = tracks.find((t) => t.id === currentTrackId) ?? tracks[0];
+      } else {
+        matchedTrack = tracks.find((t) => t.id === formNoteTrackId);
+      }
+
       setNote({
         id: uid("note"),
         text,
@@ -552,11 +732,12 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
         expiresAt: now + NOTE_DURATION_MS,
       });
       setIsDirty(true);
+      setModal(null);
+      showToast("24h note posted");
     } else {
       const label = sanitizeText(formTitle, 20);
-      const imageUrl = sanitizeImageUrl(formImage);
-      if (!label || !imageUrl) {
-        showToast("Enter a highlight label and cover photo.");
+      if (!label || !formImage) {
+        showToast("Upload a photo or video and enter a highlight label.");
         return;
       }
       setHighlights((prev) => [
@@ -564,13 +745,15 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
         {
           id: uid("hl"),
           label,
-          imageUrl,
+          imageUrl: formImage,
+          mediaKind: formMediaKind,
           caption: sanitizeText(formLocation, 80),
         },
       ]);
       setIsDirty(true);
+      setModal(null);
+      showToast("Story highlight pinned!");
     }
-    setModal(null);
   };
 
   const saveAlbum = () => {
@@ -633,7 +816,7 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
     const title = sanitizeText(formTitle, 40);
     const imageUrl = sanitizeImageUrl(formImage);
     if (!title || !imageUrl) {
-      showToast("Add a photo title and image first.");
+      showToast("Add a photo title and upload an image first.");
       return;
     }
     let targetAlbumId = formAlbumId || albums[0]?.id;
@@ -676,11 +859,10 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
       if (typeof d.followers === "number") {
         setProfile((prev) => ({ ...prev, followersCount: String(d.followers) }));
       }
-      // Re-fetch profile if following unlocked a private profile
       if (nowFollowing && isPrivateLocked && targetHandle) {
-        const unlocked = await fetch(`/api/profile?handle=${encodeURIComponent(targetHandle)}`).then((r) =>
-          r.json()
-        );
+        const unlocked = await fetch(
+          `/api/profile?handle=${encodeURIComponent(targetHandle)}`
+        ).then((r) => r.json());
         if (unlocked?.ok) {
           setIsPrivateLocked(Boolean(unlocked.isPrivateLocked));
           setPostcards(Array.isArray(unlocked.postcards) ? unlocked.postcards : []);
@@ -709,11 +891,24 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
       router.push("/login");
       return;
     }
-    const data = (await res.json()) as { ok: boolean; id?: string };
+    const data = (await res.json()) as { ok: boolean; id?: string; message?: string };
     if (data.ok && data.id) {
       router.push(`/messaging-community?channel=${encodeURIComponent(data.id)}`);
     } else {
-      router.push("/messaging-community");
+      showToast(data.message ?? "Cannot message this account due to privacy settings.");
+    }
+  };
+
+  const handleBlockVisitor = async () => {
+    if (!profile.handle) return;
+    const res = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "block", handle: profile.handle }),
+    });
+    if (res.ok) {
+      showToast(`Blocked ${profile.handle}`);
+      router.push("/home");
     }
   };
 
@@ -740,6 +935,15 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
           <MessageSquare className="h-3.5 w-3.5 text-[var(--accent)]" />
           Message
         </button>
+        <button
+          type="button"
+          onClick={handleBlockVisitor}
+          title={`Block ${profile.handle}`}
+          className="flex items-center gap-1 rounded-full border border-white/15 bg-white/5 px-3 py-1.5 font-mono text-[10px] uppercase tracking-wider text-neutral-300 transition hover:border-red-400/50 hover:text-red-200"
+        >
+          <Ban className="h-3.5 w-3.5" />
+          Block
+        </button>
       </div>
     ) : undefined;
 
@@ -757,9 +961,9 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
           </div>
         ) : notFound ? (
           <div className="glass-panel mx-auto max-w-lg rounded-3xl p-10 text-center">
-            <p className="font-serif text-3xl text-white">Profile not found</p>
+            <p className="font-serif text-3xl text-white">Profile unavailable</p>
             <p className="mt-2 text-sm text-neutral-400">
-              No creator matches <span className="text-white">{targetHandle}</span>.
+              No accessible creator matches <span className="text-white">{targetHandle}</span>.
             </p>
           </div>
         ) : isPrivateLocked ? (
@@ -797,12 +1001,7 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
                 activeNote={note}
                 tracks={tracks}
                 currentTrackId={currentTrackId}
-                isPlaying={isPlaying}
-                onSelectTrack={(id) => {
-                  setCurrentTrackId(id);
-                  setIsPlaying(true);
-                }}
-                onTogglePlay={() => setIsPlaying((v) => !v)}
+                onSelectTrack={(id) => setCurrentTrackId(id)}
                 onOpenAddMusic={openAddMusic}
                 onDeleteTrack={(id) => {
                   setTracks((prev) => prev.filter((t) => t.id !== id));
@@ -810,7 +1009,7 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
                 }}
                 onOpenEditProfile={openEditProfile}
                 onQuickChangeAvatar={handleQuickChangeAvatar}
-                onOpenAddNoteOrStory={openAddNoteOrStory}
+                onOpenAddNoteOrStory={() => openAddNoteOrStory("note")}
                 onClearNote={() => {
                   setNote(null);
                   setIsDirty(true);
@@ -826,17 +1025,11 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
               />
             </section>
 
-            {/* Horizontal Scrollable Story Highlights Bar */}
+            {/* Horizontal Scrollable Story Highlights Bar (Photos & Videos!) */}
             <StoryBar
               highlights={highlights}
               viewMode={viewMode}
-              onAddStory={() => {
-                setFormNoteMode("story");
-                setFormTitle("");
-                setFormLocation("");
-                setFormImage("");
-                setModal({ type: "addNoteOrStory" });
-              }}
+              onAddStory={() => openAddNoteOrStory("story")}
               onSelectHighlight={(highlight) =>
                 setModal({ type: "viewHighlight", highlight })
               }
@@ -881,7 +1074,7 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
           </div>
         )}
 
-        {/* Modals */}
+        {/* Edit Profile Modal */}
         <Modal
           open={modal?.type === "editProfile"}
           title="Edit Profile"
@@ -925,23 +1118,15 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
               </div>
               <label className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-white/25 bg-white/5 px-3 py-3 text-xs font-medium text-white transition hover:border-[var(--accent)] hover:text-[var(--accent)]">
                 <Upload className="h-4 w-4" />
-                Upload avatar image (JPG, PNG, WebP)
+                {uploadingMedia ? "Uploading..." : "Upload avatar image (JPG, PNG, WebP)"}
                 <input
                   type="file"
                   accept="image/jpeg,image/png,image/webp"
-                  onChange={(e) => handleFilePick(e, setFormAvatar)}
+                  onChange={(e) => handleImagePick(e, setFormAvatar)}
                   className="hidden"
                 />
               </label>
             </div>
-            <label className="block text-xs text-neutral-400">
-              Or paste avatar image URL
-              <input
-                value={formAvatar}
-                onChange={(e) => setFormAvatar(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none focus:border-[var(--accent)]"
-              />
-            </label>
             <button
               type="button"
               onClick={saveProfile}
@@ -953,6 +1138,7 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
           </div>
         </Modal>
 
+        {/* Edit Postcard Modal */}
         <Modal
           open={modal?.type === "editPostcard"}
           title="Edit Postcard & Theme Color"
@@ -987,27 +1173,18 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
               </div>
               <label className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-white/25 bg-white/5 px-3 py-4 text-xs font-medium text-white transition hover:border-[var(--accent)] hover:text-[var(--accent)]">
                 <Upload className="h-4 w-4" />
-                Upload postcard photo from computer
+                {uploadingMedia ? "Uploading..." : "Upload postcard photo from computer"}
                 <input
                   type="file"
                   accept="image/jpeg,image/png,image/webp"
-                  onChange={(e) => handleFilePick(e, setFormImage)}
+                  onChange={(e) => handleImagePick(e, setFormImage)}
                   className="hidden"
                 />
               </label>
             </div>
-            <label className="block text-xs text-neutral-400">
-              Or paste image URL
-              <input
-                value={formImage}
-                onChange={(e) => setFormImage(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none focus:border-[var(--accent)]"
-              />
-            </label>
             <div>
               <p className="mb-2 text-xs text-neutral-400">
-                Choose any theme color for this postcard (visitors can preview
-                it, only you can save it):
+                Choose any theme color for this postcard:
               </p>
               <div className="flex flex-wrap items-center gap-2.5">
                 {COLOR_SWATCHES.map((hex) => (
@@ -1066,53 +1243,114 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
           </div>
         </Modal>
 
+        {/* ADD PROFILE MUSIC + USER PLAYLIST MODAL (SIMULTANEOUS!) */}
         <Modal
           open={modal?.type === "addMusic"}
-          title="Add Music (Spotify)"
+          title="Add Profile Music & Playlist"
           onClose={() => setModal(null)}
         >
           <div className="space-y-4">
-            <p className="text-xs text-neutral-400">
-              Enter a song title and optional Spotify track link to embed an playable track preview on your profile and 24-hour notes.
+            <p className="text-xs text-neutral-300">
+              Add a featured profile song <strong>and</strong> attach your Spotify playlist at the same time. Music keeps playing even when you switch tabs (click <strong>×</strong> anytime to stop).
             </p>
-            <label className="block text-xs text-neutral-400">
-              Track title
-              <input
-                value={formTitle}
-                onChange={(e) => setFormTitle(e.target.value)}
-                placeholder="e.g., Sunsetz"
-                className="mt-1 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none focus:border-[var(--accent)]"
-              />
-            </label>
-            <label className="block text-xs text-neutral-400">
-              Artist
-              <input
-                value={formArtist}
-                onChange={(e) => setFormArtist(e.target.value)}
-                placeholder="e.g., Cigarettes After Sex"
-                className="mt-1 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none focus:border-[var(--accent)]"
-              />
-            </label>
-            <label className="block text-xs text-neutral-400">
-              Spotify Track URL (optional)
+
+            {/* 1. Profile Song (Spotify Track OR Local Audio Upload) */}
+            <div className="space-y-2.5 rounded-2xl border border-white/10 bg-white/[0.03] p-3.5">
+              <p className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-[var(--accent)]">
+                <Music className="h-3.5 w-3.5" />
+                1. Featured Profile Song
+              </p>
+
               <input
                 value={formTrackUrl}
-                onChange={(e) => setFormTrackUrl(e.target.value)}
-                placeholder="https://open.spotify.com/track/..."
-                className="mt-1 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none focus:border-[var(--accent)]"
+                onChange={(e) => {
+                  setFormTrackUrl(e.target.value);
+                  autoResolveSpotifyUrl(e.target.value, "song");
+                }}
+                placeholder="Paste Spotify song URL (https://open.spotify.com/track/...)"
+                className="w-full rounded-xl border border-white/10 bg-black/45 px-3 py-2 text-xs text-white outline-none focus:border-[var(--accent)]"
               />
-            </label>
+
+              <div className="flex items-center gap-2">
+                <label className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-white/20 bg-white/5 px-3 py-2 text-xs text-neutral-200 transition hover:border-[var(--accent)]">
+                  <Upload className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  {formAudioUrl
+                    ? "Audio uploaded (click to replace)"
+                    : uploadingMedia
+                    ? "Uploading audio..."
+                    : "Or upload MP3 / M4A / WAV from computer"}
+                  <input
+                    type="file"
+                    accept="audio/mpeg,audio/mp3,audio/wav,audio/mp4,audio/x-m4a,audio/ogg"
+                    onChange={handleAudioPick}
+                    className="hidden"
+                  />
+                </label>
+                {formAudioUrl && (
+                  <button
+                    type="button"
+                    onClick={() => setFormAudioUrl("")}
+                    className="rounded-full bg-white/10 p-1.5 text-neutral-300 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <input
+                  value={formTitle}
+                  onChange={(e) => setFormTitle(e.target.value)}
+                  placeholder={resolvingMusic ? "Fetching title..." : "Song title"}
+                  className="rounded-xl border border-white/10 bg-black/45 px-3 py-2 text-xs text-white outline-none focus:border-[var(--accent)]"
+                />
+                <input
+                  value={formArtist}
+                  onChange={(e) => setFormArtist(e.target.value)}
+                  placeholder="Artist name"
+                  className="rounded-xl border border-white/10 bg-black/45 px-3 py-2 text-xs text-white outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+            </div>
+
+            {/* 2. Simultaneous Spotify Playlist Attachment */}
+            <div className="space-y-2.5 rounded-2xl border border-white/10 bg-white/[0.03] p-3.5">
+              <p className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-[var(--accent)]">
+                <ListMusic className="h-3.5 w-3.5" />
+                2. Attach Your Spotify Playlist (Optional — added simultaneously)
+              </p>
+              <input
+                value={formPlaylistUrl}
+                onChange={(e) => {
+                  setFormPlaylistUrl(e.target.value);
+                  autoResolveSpotifyUrl(e.target.value, "playlist");
+                }}
+                placeholder="https://open.spotify.com/playlist/..."
+                className="w-full rounded-xl border border-white/10 bg-black/45 px-3 py-2 text-xs text-white outline-none focus:border-[var(--accent)]"
+              />
+              {formPlaylistUrl.trim() && (
+                <input
+                  value={formPlaylistTitle}
+                  onChange={(e) => setFormPlaylistTitle(e.target.value)}
+                  placeholder="Playlist title (e.g. Late Night Vibes)"
+                  className="w-full rounded-xl border border-white/10 bg-black/45 px-3 py-2 text-xs text-white outline-none focus:border-[var(--accent)]"
+                />
+              )}
+            </div>
+
             <button
               type="button"
+              disabled={uploadingMedia}
               onClick={saveMusic}
-              className="w-full rounded-full py-2.5 text-sm font-semibold text-[#0b0c10]"
+              className="w-full rounded-full py-2.5 text-sm font-semibold text-[#0b0c10] disabled:opacity-50"
               style={{ backgroundColor: "var(--accent)" }}
             >
-              Add to Music Bar
+              Save to Profile &amp; Playlist
             </button>
           </div>
         </Modal>
 
+        {/* ADD 24H NOTE OR STORY HIGHLIGHT (WITH DIRECT PHOTO / VIDEO FILE UPLOAD!) */}
         <Modal
           open={modal?.type === "addNoteOrStory"}
           title={
@@ -1149,26 +1387,99 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
             </div>
 
             {formNoteMode === "note" ? (
-              <label className="block text-xs text-neutral-400">
-                Short note (expires automatically in 24 hours, paired with
-                your active music track)
-                <input
-                  maxLength={80}
-                  value={formTitle}
-                  onChange={(e) => setFormTitle(e.target.value)}
-                  placeholder="What's playing in your mind?"
-                  className="mt-1 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none focus:border-[var(--accent)]"
-                />
-              </label>
+              <div className="space-y-3">
+                <label className="block text-xs text-neutral-400">
+                  Short note (expires automatically in 24 hours)
+                  <input
+                    maxLength={80}
+                    value={formTitle}
+                    onChange={(e) => setFormTitle(e.target.value)}
+                    placeholder="What's on your mind?"
+                    className="mt-1.5 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2.5 text-sm text-white outline-none focus:border-[var(--accent)]"
+                  />
+                </label>
+
+                <label className="block text-xs text-neutral-400">
+                  Attach song from your playlist
+                  <select
+                    value={formNoteTrackId}
+                    onChange={(e) => setFormNoteTrackId(e.target.value)}
+                    className="mt-1.5 w-full rounded-xl border border-white/10 bg-[#14161d] px-3 py-2.5 text-sm text-white outline-none focus:border-[var(--accent)]"
+                  >
+                    <option value="active">
+                      {tracks.length > 0
+                        ? `Active song (${(tracks.find((t) => t.id === currentTrackId) ?? tracks[0]).title})`
+                        : "No song"}
+                    </option>
+                    <option value="none">No song (text note only)</option>
+                    {tracks.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.title} — {t.artist}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
             ) : (
-              <>
+              <div className="space-y-3.5">
+                {formImage ? (
+                  <div className="relative aspect-[4/5] max-h-64 w-full overflow-hidden rounded-2xl bg-black">
+                    {formMediaKind === "video" ? (
+                      <video
+                        src={formImage}
+                        controls
+                        playsInline
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <img
+                        src={formImage}
+                        alt="Story preview"
+                        className="h-full w-full object-cover"
+                      />
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setFormImage("")}
+                      className="absolute right-2.5 top-2.5 rounded-full bg-black/75 p-1.5 text-white"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                ) : (
+                  <label className="flex h-48 cursor-pointer flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-white/25 bg-white/5 p-4 text-center transition hover:border-[var(--accent)]">
+                    <div className="flex items-center gap-2 text-neutral-300">
+                      <ImagePlus className="h-8 w-8" />
+                      <Video className="h-8 w-8" />
+                    </div>
+                    <span className="text-xs text-neutral-300">
+                      {uploadingMedia
+                        ? "Uploading media..."
+                        : "Choose a Photo (JPG, PNG, WebP) or Video (MP4, WebM, MOV)"}
+                    </span>
+                    <span
+                      className="flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-[#0b0c10]"
+                      style={{ backgroundColor: "var(--accent)" }}
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      Select Photo or Video
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp,video/mp4,video/webm,video/quicktime"
+                      onChange={handleStoryMediaPick}
+                      className="hidden"
+                    />
+                  </label>
+                )}
+
                 <label className="block text-xs text-neutral-400">
                   Highlight label
                   <input
                     maxLength={20}
                     value={formTitle}
                     onChange={(e) => setFormTitle(e.target.value)}
-                    placeholder="e.g., France"
+                    placeholder="e.g., Bangalore, Campus, Travel"
                     className="mt-1 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none focus:border-[var(--accent)]"
                   />
                 </label>
@@ -1181,35 +1492,22 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
                     className="mt-1 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none focus:border-[var(--accent)]"
                   />
                 </label>
-                <label className="block text-xs text-neutral-400">
-                  Cover image URL or upload
-                  <input
-                    value={formImage}
-                    onChange={(e) => setFormImage(e.target.value)}
-                    placeholder="https://..."
-                    className="mt-1 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none focus:border-[var(--accent)]"
-                  />
-                  <input
-                    type="file"
-                    accept="image/jpeg,image/png,image/webp"
-                    onChange={(e) => handleFilePick(e, setFormImage)}
-                    className="mt-2 block w-full text-xs text-neutral-400"
-                  />
-                </label>
-              </>
+              </div>
             )}
 
             <button
               type="button"
+              disabled={uploadingMedia}
               onClick={saveNoteOrStory}
-              className="w-full rounded-full py-2.5 text-sm font-semibold text-[#0b0c10]"
+              className="w-full rounded-full py-2.5 text-sm font-semibold text-[#0b0c10] disabled:opacity-50"
               style={{ backgroundColor: "var(--accent)" }}
             >
-              {formNoteMode === "note" ? "Post 24h Note" : "Pin Highlight"}
+              {formNoteMode === "note" ? "Post 24h Note" : "Pin Story Highlight"}
             </button>
           </div>
         </Modal>
 
+        {/* View Story Highlight Modal (Supports Both Photo & Video!) */}
         <Modal
           open={modal?.type === "viewHighlight"}
           title={
@@ -1220,12 +1518,22 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
           {modal?.type === "viewHighlight" && (
             <div className="space-y-3">
               <div className="aspect-[4/5] w-full overflow-hidden rounded-2xl bg-black">
-                <img
-                  src={modal.highlight.imageUrl}
-                  alt={modal.highlight.label}
-                  draggable={false}
-                  className="h-full w-full object-cover"
-                />
+                {modal.highlight.mediaKind === "video" ? (
+                  <video
+                    src={modal.highlight.imageUrl}
+                    controls
+                    autoPlay
+                    playsInline
+                    className="h-full w-full object-cover"
+                  />
+                ) : (
+                  <img
+                    src={modal.highlight.imageUrl}
+                    alt={modal.highlight.label}
+                    draggable={false}
+                    className="h-full w-full object-cover"
+                  />
+                )}
               </div>
               {modal.highlight.caption && (
                 <p className="text-center text-sm text-neutral-300">
@@ -1236,6 +1544,7 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
           )}
         </Modal>
 
+        {/* Create Album Modal */}
         <Modal
           open={modal?.type === "addAlbum"}
           title="Create New Album"
@@ -1262,6 +1571,7 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
           </div>
         </Modal>
 
+        {/* Rename / Delete Album Modal */}
         <Modal
           open={modal?.type === "renameAlbum"}
           title="Rename Album"
@@ -1301,6 +1611,7 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
           )}
         </Modal>
 
+        {/* Add Vision Photo Modal */}
         <Modal
           open={modal?.type === "addPhoto"}
           title={`Add Photo (${photos.length}/${MAX_VISION_PHOTOS})`}
@@ -1353,28 +1664,20 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
               </div>
               <label className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-white/25 bg-white/5 px-3 py-4 text-xs font-medium text-white transition hover:border-[var(--accent)] hover:text-[var(--accent)]">
                 <Upload className="h-4 w-4" />
-                Upload photo from computer (max 10 MB)
+                {uploadingMedia ? "Uploading..." : "Upload photo from computer (max 10 MB)"}
                 <input
                   type="file"
                   accept="image/jpeg,image/png,image/webp"
-                  onChange={(e) => handleFilePick(e, setFormImage)}
+                  onChange={(e) => handleImagePick(e, setFormImage)}
                   className="hidden"
                 />
               </label>
             </div>
-            <label className="block text-xs text-neutral-400">
-              Or paste image URL
-              <input
-                value={formImage}
-                onChange={(e) => setFormImage(e.target.value)}
-                placeholder="https://..."
-                className="mt-1 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none focus:border-[var(--accent)]"
-              />
-            </label>
             <button
               type="button"
+              disabled={uploadingMedia}
               onClick={savePhoto}
-              className="w-full rounded-full py-2.5 text-sm font-semibold text-[#0b0c10]"
+              className="w-full rounded-full py-2.5 text-sm font-semibold text-[#0b0c10] disabled:opacity-50"
               style={{ backgroundColor: "var(--accent)" }}
             >
               Add to Vision Board
@@ -1382,6 +1685,7 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
           </div>
         </Modal>
 
+        {/* Edit Vision Photo Modal */}
         <Modal
           open={modal?.type === "editPhoto"}
           title="Edit / Replace Vision Board Photo"
@@ -1401,23 +1705,15 @@ export function ProfilePage({ targetHandle }: { targetHandle?: string } = {}) {
                 </div>
                 <label className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-white/25 bg-white/5 px-3 py-4 text-xs font-medium text-white transition hover:border-[var(--accent)] hover:text-[var(--accent)]">
                   <Upload className="h-4 w-4" />
-                  Replace with photo from computer
+                  {uploadingMedia ? "Uploading..." : "Replace with photo from computer"}
                   <input
                     type="file"
                     accept="image/jpeg,image/png,image/webp"
-                    onChange={(e) => handleFilePick(e, setFormImage)}
+                    onChange={(e) => handleImagePick(e, setFormImage)}
                     className="hidden"
                   />
                 </label>
               </div>
-              <label className="block text-xs text-neutral-400">
-                Or paste image URL
-                <input
-                  value={formImage}
-                  onChange={(e) => setFormImage(e.target.value)}
-                  className="mt-1 w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white outline-none focus:border-[var(--accent)]"
-                />
-              </label>
               <label className="block text-xs text-neutral-400">
                 Photo title
                 <input

@@ -18,9 +18,13 @@ const MIME: Record<string, string> = {
   ".mkv": "video/x-matroska",
   ".avi": "video/x-msvideo",
   ".ogv": "video/ogg",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
 };
 
-const SAFE_FILE_RE = /^[a-f0-9-]+\.(jpg|jpeg|png|webp|heic|mp4|webm|mov|m4v|mkv|avi|ogv)$/i;
+const SAFE_FILE_RE =
+  /^[a-f0-9-]+\.(jpg|jpeg|png|webp|heic|mp4|webm|mov|m4v|mkv|avi|ogv|mp3|wav|m4a)$/i;
 
 function resolveMediaOwnerId(db: ReturnType<typeof getDb>, mediaUrl: string): {
   ownerId: string | null;
@@ -39,9 +43,20 @@ function resolveMediaOwnerId(db: ReturnType<typeof getDb>, mediaUrl: string): {
        UNION ALL SELECT owner_id FROM vision_photos WHERE image_url = ?
        UNION ALL SELECT author_id AS owner_id FROM feed_posts WHERE image_url = ?
        UNION ALL SELECT owner_id FROM stories WHERE image_url = ?
+       UNION ALL SELECT owner_id FROM tracks WHERE audio_url = ?
+       UNION ALL SELECT owner_id FROM notes WHERE audio_url = ?
        LIMIT 1`
     )
-    .get(mediaUrl, mediaUrl, mediaUrl, mediaUrl, mediaUrl, mediaUrl) as
+    .get(
+      mediaUrl,
+      mediaUrl,
+      mediaUrl,
+      mediaUrl,
+      mediaUrl,
+      mediaUrl,
+      mediaUrl,
+      mediaUrl
+    ) as
     | { owner_id: string }
     | undefined;
 

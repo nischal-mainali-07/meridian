@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { attachSessionCookie, createSessionToken } from "@/services/database-auth/auth";
 import { getDb, verifyPassword } from "@/services/database-auth/local-db";
 import { checkRateLimit } from "@/services/database-auth/rate-limit";
+import { issueVerificationChallenge } from "@/services/database-auth/verification";
 
 export async function POST(request: Request) {
   const rl = checkRateLimit(request, "login", 10, 60 * 1000);
@@ -17,22 +18,25 @@ export async function POST(request: Request) {
       email?: string;
       password?: string;
     };
-    const email = (body.email ?? "").trim().toLowerCase();
+    const identifier = (body.email ?? "").trim().toLowerCase();
     const password = body.password ?? "";
 
-    if (!email || email.length > 120 || !password || password.length > 128) {
+    if (!identifier || identifier.length > 120 || !password || password.length > 128) {
       return NextResponse.json(
-        { ok: false, message: "Incorrect email or password." },
+        { ok: false, message: "Incorrect email/username or password." },
         { status: 401 }
       );
     }
 
     const db = getDb();
+    const normalizedHandle = identifier.startsWith("@") ? identifier : `@${identifier}`;
     const user = db
       .prepare(
-        "SELECT id, email, password_hash, name, handle, role, avatar_url FROM users WHERE lower(email) = lower(?)"
+        `SELECT id, email, password_hash, name, handle, role, avatar_url, COALESCE(email_verified, 1) AS email_verified
+         FROM users
+         WHERE lower(email) = lower(?) OR lower(handle) = lower(?)`
       )
-      .get(email) as
+      .get(identifier, normalizedHandle) as
       | {
           id: string;
           email: string;
@@ -41,19 +45,48 @@ export async function POST(request: Request) {
           handle: string;
           role: string;
           avatar_url: string;
+          email_verified: number;
         }
       | undefined;
 
     if (!user || !verifyPassword(password, user.password_hash)) {
       return NextResponse.json(
-        { ok: false, message: "Incorrect email or password." },
+        { ok: false, message: "Incorrect email/username or password." },
         { status: 401 }
       );
+    }
+
+    const settings = db
+      .prepare("SELECT two_factor_otp FROM user_settings WHERE user_id = ?")
+      .get(user.id) as { two_factor_otp: number } | undefined;
+
+    const needsVerification =
+      user.email_verified === 0 || Boolean(settings?.two_factor_otp ?? 1);
+
+    if (needsVerification) {
+      const purpose = user.email_verified === 0 ? "signup_verify" : "login_2fa";
+      const challenge = await issueVerificationChallenge(
+        db,
+        user.id,
+        user.email,
+        purpose
+      );
+      return NextResponse.json({
+        ok: true,
+        requiresVerification: true,
+        purpose,
+        challengeId: challenge.challengeId,
+        maskedEmail: challenge.maskedEmail,
+        handle: user.handle,
+        deliveredByEmail: challenge.deliveredByEmail,
+        previewCode: challenge.previewCode,
+      });
     }
 
     const token = createSessionToken(user.id);
     const res = NextResponse.json({
       ok: true,
+      requiresVerification: false,
       user: {
         id: user.id,
         email: user.email,

@@ -2,9 +2,24 @@
 
 import { useEffect, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
-import { ArrowLeft, ArrowRight, CheckCircle2, XCircle } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  CheckCircle2,
+  KeyRound,
+  MailCheck,
+  RefreshCw,
+  ShieldCheck,
+  XCircle,
+} from "lucide-react";
 
-type AuthView = "choose" | "signin" | "signup";
+type AuthView =
+  | "choose"
+  | "signin"
+  | "signup"
+  | "verify"
+  | "forgot_request"
+  | "forgot_reset";
 
 interface UsernameCheck {
   state: "idle" | "checking" | "available" | "taken" | "invalid";
@@ -18,7 +33,21 @@ export default function LoginPage() {
   const [handle, setHandle] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+
+  // Verification & Recovery states
+  const [challengeId, setChallengeId] = useState("");
+  const [verifyPurpose, setVerifyPurpose] = useState<"signup_verify" | "login_2fa">("signup_verify");
+  const [maskedEmail, setMaskedEmail] = useState("");
+  const [targetHandle, setTargetHandle] = useState("");
+  const [previewCode, setPreviewCode] = useState<string | null>(null);
+  const [otpCode, setOtpCode] = useState("");
+
+  const [recoveryIdentifier, setRecoveryIdentifier] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+
   const [error, setError] = useState<string | null>(null);
+  const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [usernameStatus, setUsernameStatus] = useState<UsernameCheck>({
     state: "idle",
@@ -66,6 +95,7 @@ export default function LoginPage() {
 
   const openView = (next: AuthView) => {
     setError(null);
+    setInfoMsg(null);
     setView(next);
   };
 
@@ -78,6 +108,7 @@ export default function LoginPage() {
 
     setLoading(true);
     setError(null);
+    setInfoMsg(null);
     try {
       const endpoint = view === "signin" ? "/api/auth/login" : "/api/auth/register";
       const payload =
@@ -90,7 +121,16 @@ export default function LoginPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = (await res.json()) as { ok: boolean; message?: string };
+      const data = (await res.json()) as {
+        ok: boolean;
+        message?: string;
+        requiresVerification?: boolean;
+        purpose?: "signup_verify" | "login_2fa";
+        challengeId?: string;
+        maskedEmail?: string;
+        handle?: string;
+        previewCode?: string;
+      };
 
       if (!data.ok) {
         setError(
@@ -99,12 +139,158 @@ export default function LoginPage() {
               ? "Wrong email or password. Please try again."
               : "Could not create your account. Please check your details.")
         );
+      } else if (data.requiresVerification && data.challengeId) {
+        setChallengeId(data.challengeId);
+        setVerifyPurpose(data.purpose ?? "signup_verify");
+        setMaskedEmail(data.maskedEmail ?? email);
+        setTargetHandle(data.handle ?? "");
+        setPreviewCode(data.previewCode ?? null);
+        setOtpCode("");
+        setView("verify");
       } else {
         router.push("/profile");
         router.refresh();
       }
     } catch {
       setError("Something went wrong. Please try again.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifySubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setLoading(true);
+    setError(null);
+    setInfoMsg(null);
+    try {
+      const res = await fetch("/api/auth/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "verify",
+          challengeId,
+          purpose: verifyPurpose,
+          code: otpCode,
+        }),
+      });
+      const data = (await res.json()) as { ok: boolean; message?: string };
+      if (!data.ok) {
+        setError(data.message ?? "Invalid verification code.");
+      } else {
+        router.push("/profile");
+        router.refresh();
+      }
+    } catch {
+      setError("Verification failed. Please try again.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleResendCode = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/auth/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "resend",
+          challengeId,
+          purpose: verifyPurpose,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok: boolean;
+        challengeId?: string;
+        previewCode?: string;
+        message?: string;
+      };
+      if (data.ok && data.challengeId) {
+        setChallengeId(data.challengeId);
+        setPreviewCode(data.previewCode ?? null);
+        setOtpCode("");
+        setInfoMsg(data.message ?? "Sent a fresh 6-digit code.");
+      } else {
+        setError(data.message ?? "Could not resend code.");
+      }
+    } catch {
+      setError("Could not resend code.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleForgotRequest = async (e: FormEvent) => {
+    e.preventDefault();
+    setLoading(true);
+    setError(null);
+    setInfoMsg(null);
+    try {
+      const res = await fetch("/api/auth/forgot-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "request",
+          identifier: recoveryIdentifier,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok: boolean;
+        challengeId?: string;
+        maskedEmail?: string;
+        handle?: string;
+        previewCode?: string;
+        message?: string;
+      };
+      if (!data.ok || !data.challengeId) {
+        setError(data.message ?? "Account not found.");
+      } else {
+        setChallengeId(data.challengeId);
+        setMaskedEmail(data.maskedEmail ?? recoveryIdentifier);
+        setTargetHandle(data.handle ?? "");
+        setPreviewCode(data.previewCode ?? null);
+        setOtpCode("");
+        setNewPassword("");
+        setConfirmPassword("");
+        setView("forgot_reset");
+      }
+    } catch {
+      setError("Could not start password recovery.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleForgotReset = async (e: FormEvent) => {
+    e.preventDefault();
+    if (newPassword !== confirmPassword) {
+      setError("Passwords do not match.");
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/auth/forgot-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "reset",
+          challengeId,
+          code: otpCode,
+          newPassword,
+        }),
+      });
+      const data = (await res.json()) as { ok: boolean; message?: string };
+      if (!data.ok) {
+        setError(data.message ?? "Could not reset password.");
+      } else {
+        router.push("/profile");
+        router.refresh();
+      }
+    } catch {
+      setError("Could not reset password.");
     } finally {
       setLoading(false);
     }
@@ -202,24 +388,36 @@ export default function LoginPage() {
               <div className="space-y-1">
                 <h2 className="font-serif text-3xl text-white">Sign in</h2>
                 <p className="text-sm text-neutral-400">
-                  Enter your email and password.
+                  Enter your email or @username and password.
                 </p>
               </div>
 
               <label className="block text-xs text-neutral-300">
-                Email
+                Email or @username
                 <input
                   required
-                  type="email"
+                  type="text"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="you@example.com"
+                  placeholder="you@example.com or @username"
                   className="mt-1.5 w-full rounded-xl border border-white/15 bg-black/45 px-4 py-3 text-sm text-white outline-none focus:border-[var(--accent)]"
                 />
               </label>
 
-              <label className="block text-xs text-neutral-300">
-                Password
+              <div>
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-neutral-300">Password</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRecoveryIdentifier(email);
+                      openView("forgot_request");
+                    }}
+                    className="text-xs font-medium text-[var(--accent)] hover:underline"
+                  >
+                    Forgot password?
+                  </button>
+                </div>
                 <input
                   required
                   type="password"
@@ -228,7 +426,7 @@ export default function LoginPage() {
                   placeholder="Your password"
                   className="mt-1.5 w-full rounded-xl border border-white/15 bg-black/45 px-4 py-3 text-sm text-white outline-none focus:border-[var(--accent)]"
                 />
-              </label>
+              </div>
 
               {error && (
                 <p className="rounded-xl bg-red-500/15 px-3.5 py-2 text-xs text-red-200">
@@ -242,7 +440,7 @@ export default function LoginPage() {
                 className="w-full rounded-full py-3 text-sm font-semibold text-[#0b0c10] transition hover:brightness-110 disabled:opacity-50"
                 style={{ backgroundColor: "var(--accent)" }}
               >
-                {loading ? "Signing in..." : "Sign in"}
+                {loading ? "Checking credentials..." : "Sign in"}
               </button>
 
               <p className="pt-1 text-center text-xs text-neutral-400">
@@ -272,7 +470,7 @@ export default function LoginPage() {
               <div className="space-y-1">
                 <h2 className="font-serif text-3xl text-white">Create account</h2>
                 <p className="text-sm text-neutral-400">
-                  Pick a unique username and set up your profile.
+                  Pick a unique username and verify your account.
                 </p>
               </div>
 
@@ -381,7 +579,7 @@ export default function LoginPage() {
                 className="w-full rounded-full py-3 text-sm font-semibold text-[#0b0c10] transition hover:brightness-110 disabled:opacity-50"
                 style={{ backgroundColor: "var(--accent)" }}
               >
-                {loading ? "Creating account..." : "Create account"}
+                {loading ? "Sending verification code..." : "Continue & Verify"}
               </button>
 
               <p className="pt-1 text-center text-xs text-neutral-400">
@@ -394,6 +592,255 @@ export default function LoginPage() {
                   Sign in
                 </button>
               </p>
+            </form>
+          )}
+
+          {/* 2-STEP VERIFICATION VIEW (AFTER SIGNUP OR LOGIN) */}
+          {view === "verify" && (
+            <form onSubmit={handleVerifySubmit} className="space-y-4">
+              <button
+                type="button"
+                onClick={() =>
+                  openView(verifyPurpose === "signup_verify" ? "signup" : "signin")
+                }
+                className="flex items-center gap-1.5 text-xs text-neutral-400 transition hover:text-white"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                Back
+              </button>
+
+              <div className="space-y-1">
+                <div className="inline-flex items-center gap-1.5 rounded-full bg-white/8 px-3 py-1 font-mono text-[10px] uppercase tracking-wider text-[var(--accent)]">
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  {verifyPurpose === "signup_verify"
+                    ? "Verify Your Email"
+                    : "2-Step Login Verification"}
+                </div>
+                <h2 className="font-serif text-3xl text-white">Enter 6-digit code</h2>
+                <p className="text-xs leading-relaxed text-neutral-300">
+                  We issued a verification code for{" "}
+                  <strong className="text-white">{targetHandle || maskedEmail}</strong>{" "}
+                  ({maskedEmail}). Valid for 10 minutes.
+                </p>
+              </div>
+
+              {previewCode && (
+                <button
+                  type="button"
+                  onClick={() => setOtpCode(previewCode)}
+                  className="flex w-full items-center justify-between rounded-2xl border border-emerald-400/35 bg-emerald-500/12 px-4 py-2.5 text-left transition hover:bg-emerald-500/20"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <MailCheck className="h-4 w-4 shrink-0 text-emerald-300" />
+                    <div>
+                      <p className="font-mono text-[10px] uppercase tracking-wider text-emerald-200">
+                        Demo Inbox Code (Click to autofill)
+                      </p>
+                      <p className="font-mono text-lg font-bold tracking-[0.25em] text-white">
+                        {previewCode}
+                      </p>
+                    </div>
+                  </div>
+                  <span className="rounded-full bg-emerald-400/20 px-2.5 py-1 font-mono text-[10px] text-emerald-200">
+                    Use code
+                  </span>
+                </button>
+              )}
+
+              <label className="block text-xs text-neutral-300">
+                6-digit verification code
+                <input
+                  required
+                  inputMode="numeric"
+                  pattern="\d{6}"
+                  maxLength={6}
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                  placeholder="000000"
+                  className="mt-1.5 w-full rounded-xl border border-white/15 bg-black/45 px-4 py-3 text-center font-mono text-xl tracking-[0.35em] text-white outline-none focus:border-[var(--accent)]"
+                />
+              </label>
+
+              {infoMsg && (
+                <p className="rounded-xl bg-emerald-500/15 px-3.5 py-2 text-xs text-emerald-200">
+                  {infoMsg}
+                </p>
+              )}
+
+              {error && (
+                <p className="rounded-xl bg-red-500/15 px-3.5 py-2 text-xs text-red-200">
+                  {error}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={loading || otpCode.length !== 6}
+                className="w-full rounded-full py-3 text-sm font-semibold text-[#0b0c10] transition hover:brightness-110 disabled:opacity-50"
+                style={{ backgroundColor: "var(--accent)" }}
+              >
+                {loading ? "Verifying..." : "Verify & Enter Meridian"}
+              </button>
+
+              <button
+                type="button"
+                disabled={loading}
+                onClick={handleResendCode}
+                className="flex w-full items-center justify-center gap-1.5 text-xs text-neutral-400 transition hover:text-white"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Resend verification code
+              </button>
+            </form>
+          )}
+
+          {/* FORGOT PASSWORD STEP 1: REQUEST RECOVERY CODE */}
+          {view === "forgot_request" && (
+            <form onSubmit={handleForgotRequest} className="space-y-4">
+              <button
+                type="button"
+                onClick={() => openView("signin")}
+                className="flex items-center gap-1.5 text-xs text-neutral-400 transition hover:text-white"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                Back to sign in
+              </button>
+
+              <div className="space-y-1">
+                <div className="inline-flex items-center gap-1.5 rounded-full bg-white/8 px-3 py-1 font-mono text-[10px] uppercase tracking-wider text-[var(--accent)]">
+                  <KeyRound className="h-3.5 w-3.5" />
+                  Account Recovery
+                </div>
+                <h2 className="font-serif text-3xl text-white">Forgot password?</h2>
+                <p className="text-xs leading-relaxed text-neutral-400">
+                  Enter the email address or @username linked to your account to receive a 6-digit recovery code.
+                </p>
+              </div>
+
+              <label className="block text-xs text-neutral-300">
+                Email or @username
+                <input
+                  required
+                  value={recoveryIdentifier}
+                  onChange={(e) => setRecoveryIdentifier(e.target.value)}
+                  placeholder="you@example.com or @username"
+                  className="mt-1.5 w-full rounded-xl border border-white/15 bg-black/45 px-4 py-3 text-sm text-white outline-none focus:border-[var(--accent)]"
+                />
+              </label>
+
+              {error && (
+                <p className="rounded-xl bg-red-500/15 px-3.5 py-2 text-xs text-red-200">
+                  {error}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={loading || !recoveryIdentifier.trim()}
+                className="w-full rounded-full py-3 text-sm font-semibold text-[#0b0c10] transition hover:brightness-110 disabled:opacity-50"
+                style={{ backgroundColor: "var(--accent)" }}
+              >
+                {loading ? "Sending recovery code..." : "Send Recovery Code"}
+              </button>
+            </form>
+          )}
+
+          {/* FORGOT PASSWORD STEP 2: ENTER CODE & SET NEW PASSWORD */}
+          {view === "forgot_reset" && (
+            <form onSubmit={handleForgotReset} className="space-y-3.5">
+              <button
+                type="button"
+                onClick={() => openView("forgot_request")}
+                className="flex items-center gap-1.5 text-xs text-neutral-400 transition hover:text-white"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                Back
+              </button>
+
+              <div className="space-y-1">
+                <h2 className="font-serif text-3xl text-white">Reset password</h2>
+                <p className="text-xs text-neutral-300">
+                  Recovering <strong className="text-[var(--accent)]">{targetHandle}</strong> ({maskedEmail}).
+                </p>
+              </div>
+
+              {previewCode && (
+                <button
+                  type="button"
+                  onClick={() => setOtpCode(previewCode)}
+                  className="flex w-full items-center justify-between rounded-2xl border border-emerald-400/35 bg-emerald-500/12 px-4 py-2 text-left transition hover:bg-emerald-500/20"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <MailCheck className="h-4 w-4 shrink-0 text-emerald-300" />
+                    <div>
+                      <p className="font-mono text-[10px] uppercase tracking-wider text-emerald-200">
+                        Demo Inbox Recovery Code (Click to autofill)
+                      </p>
+                      <p className="font-mono text-base font-bold tracking-[0.25em] text-white">
+                        {previewCode}
+                      </p>
+                    </div>
+                  </div>
+                  <span className="rounded-full bg-emerald-400/20 px-2.5 py-1 font-mono text-[10px] text-emerald-200">
+                    Use
+                  </span>
+                </button>
+              )}
+
+              <label className="block text-xs text-neutral-300">
+                6-digit recovery code
+                <input
+                  required
+                  inputMode="numeric"
+                  pattern="\d{6}"
+                  maxLength={6}
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                  placeholder="000000"
+                  className="mt-1 w-full rounded-xl border border-white/15 bg-black/45 px-4 py-2.5 text-center font-mono text-lg tracking-[0.35em] text-white outline-none focus:border-[var(--accent)]"
+                />
+              </label>
+
+              <label className="block text-xs text-neutral-300">
+                New password
+                <input
+                  required
+                  type="password"
+                  minLength={6}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="At least 6 characters"
+                  className="mt-1 w-full rounded-xl border border-white/15 bg-black/45 px-4 py-2.5 text-sm text-white outline-none focus:border-[var(--accent)]"
+                />
+              </label>
+
+              <label className="block text-xs text-neutral-300">
+                Confirm new password
+                <input
+                  required
+                  type="password"
+                  minLength={6}
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Re-enter new password"
+                  className="mt-1 w-full rounded-xl border border-white/15 bg-black/45 px-4 py-2.5 text-sm text-white outline-none focus:border-[var(--accent)]"
+                />
+              </label>
+
+              {error && (
+                <p className="rounded-xl bg-red-500/15 px-3.5 py-2 text-xs text-red-200">
+                  {error}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={loading || otpCode.length !== 6 || newPassword.length < 6}
+                className="w-full rounded-full py-3 text-sm font-semibold text-[#0b0c10] transition hover:brightness-110 disabled:opacity-50"
+                style={{ backgroundColor: "var(--accent)" }}
+              >
+                {loading ? "Resetting password..." : "Reset Password & Sign In"}
+              </button>
             </form>
           )}
         </div>

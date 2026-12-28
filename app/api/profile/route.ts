@@ -5,6 +5,7 @@ import {
   canViewUserContent,
   cleanupOrphanedMediaFile,
   getDb,
+  isBlockedBetween,
   runInTransaction,
 } from "@/services/database-auth/local-db";
 import {
@@ -24,7 +25,15 @@ type OwnedTable =
   | "albums"
   | "vision_photos";
 
-/** Ensures an incoming row ID is unique and cannot collide with another user's rows. */
+function sanitizeMediaPath(value: string | undefined | null): string {
+  const trimmed = (value ?? "").trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("/api/media/")) {
+    return /^\/api\/media\/[a-zA-Z0-9._-]+$/.test(trimmed) ? trimmed : "";
+  }
+  return sanitizeImageUrl(trimmed);
+}
+
 function ensureOwnedRowId(
   db: ReturnType<typeof getDb>,
   table: OwnedTable,
@@ -75,6 +84,10 @@ export async function GET(request: Request) {
 
   const ownerId = String(user.id);
   const isAuthenticatedOwner = session.id === ownerId;
+
+  if (!isAuthenticatedOwner && isBlockedBetween(db, session.id, ownerId)) {
+    return NextResponse.json({ ok: false, message: "Profile unavailable." }, { status: 404 });
+  }
 
   const realPostsCount = (
     db.prepare("SELECT COUNT(*) as c FROM feed_posts WHERE author_id = ?").get(ownerId) as { c: number }
@@ -137,7 +150,7 @@ export async function GET(request: Request) {
     .all(ownerId);
   const tracks = db
     .prepare(
-      "SELECT id, title, artist, spotify_id AS spotifyId FROM tracks WHERE owner_id = ? ORDER BY position ASC"
+      "SELECT id, title, artist, spotify_id AS spotifyId, COALESCE(embed_kind, 'track') AS embedKind, audio_url AS audioUrl FROM tracks WHERE owner_id = ? ORDER BY position ASC"
     )
     .all(ownerId);
   const rawNote = db
@@ -145,7 +158,7 @@ export async function GET(request: Request) {
     .get(ownerId, Date.now()) as Record<string, unknown> | undefined;
   const highlights = db
     .prepare(
-      "SELECT id, label, image_url AS imageUrl, caption FROM highlights WHERE owner_id = ? ORDER BY position ASC"
+      "SELECT id, label, image_url AS imageUrl, COALESCE(media_kind, 'image') AS mediaKind, caption FROM highlights WHERE owner_id = ? ORDER BY position ASC"
     )
     .all(ownerId);
   const albums = db
@@ -196,6 +209,8 @@ export async function GET(request: Request) {
                 title: rawNote.track_title,
                 artist: rawNote.track_artist ?? "",
                 spotifyId: rawNote.spotify_id ?? undefined,
+                embedKind: rawNote.embed_kind ?? "track",
+                audioUrl: rawNote.audio_url ?? undefined,
               }
             : undefined,
         }
@@ -235,15 +250,34 @@ export async function PUT(request: Request) {
         imageUrl: string;
         accentColor: string;
       }>;
-      tracks?: Array<{ id: string; title: string; artist: string; spotifyId?: string }>;
+      tracks?: Array<{
+        id: string;
+        title: string;
+        artist: string;
+        spotifyId?: string;
+        embedKind?: string;
+        audioUrl?: string;
+      }>;
       note?: {
         id: string;
         text: string;
         createdAt: number;
         expiresAt: number;
-        track?: { title: string; artist: string; spotifyId?: string };
+        track?: {
+          title: string;
+          artist: string;
+          spotifyId?: string;
+          embedKind?: string;
+          audioUrl?: string;
+        };
       } | null;
-      highlights?: Array<{ id: string; label: string; imageUrl: string; caption: string }>;
+      highlights?: Array<{
+        id: string;
+        label: string;
+        imageUrl: string;
+        mediaKind?: string;
+        caption: string;
+      }>;
       albums?: Array<{ id: string; name: string }>;
       photos?: Array<{
         id: string;
@@ -273,7 +307,6 @@ export async function PUT(request: Request) {
     const db = getDb();
     const uid = session.id;
 
-    // Collect previous local media URLs so replaced/removed uploads get cleaned from disk
     const previousMediaUrls = new Set<string>();
     const prevUser = db
       .prepare("SELECT avatar_url FROM users WHERE id = ?")
@@ -286,6 +319,14 @@ export async function PUT(request: Request) {
         .all(uid) as Array<{ image_url: string }>;
       for (const r of rows) {
         if (r.image_url?.startsWith("/api/media/")) previousMediaUrls.add(r.image_url);
+      }
+    }
+    for (const tbl of ["tracks", "notes"] as const) {
+      const rows = db
+        .prepare(`SELECT audio_url FROM ${tbl} WHERE owner_id = ?`)
+        .all(uid) as Array<{ audio_url: string | null }>;
+      for (const r of rows) {
+        if (r.audio_url?.startsWith("/api/media/")) previousMediaUrls.add(r.audio_url);
       }
     }
 
@@ -316,7 +357,6 @@ export async function PUT(request: Request) {
           uid
         );
 
-        // Keep user_settings in sync with profile shield & drift theme
         db.prepare(
           `INSERT INTO user_settings (user_id, anti_capture, drift_default)
            VALUES (?, ?, ?)
@@ -325,7 +365,6 @@ export async function PUT(request: Request) {
              drift_default = excluded.drift_default`
         ).run(uid, nextProtected, nextDrift);
 
-        // Keep denormalized author display info synced across feed posts & reels
         db.prepare(
           "UPDATE feed_posts SET author_name = ?, author_avatar = ? WHERE author_id = ?"
         ).run(nextName, nextAvatar, uid);
@@ -363,7 +402,7 @@ export async function PUT(request: Request) {
         const usedIds = new Set<string>();
         db.prepare("DELETE FROM tracks WHERE owner_id = ?").run(uid);
         const ins = db.prepare(
-          "INSERT INTO tracks (id, owner_id, title, artist, spotify_id, position) VALUES (?, ?, ?, ?, ?, ?)"
+          "INSERT INTO tracks (id, owner_id, title, artist, spotify_id, embed_kind, audio_url, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
         );
         body.tracks.slice(0, 30).forEach((t, i) => {
           const safeTitle = sanitizeText(t.title, 60);
@@ -371,12 +410,18 @@ export async function PUT(request: Request) {
           const safeId = ensureOwnedRowId(db, "tracks", t.id, uid, "tr", usedIds);
           const safeSpotify =
             t.spotifyId && /^[a-zA-Z0-9]{22}$/.test(t.spotifyId) ? t.spotifyId : null;
+          const safeKind = ["track", "playlist", "album", "audio"].includes(t.embedKind ?? "")
+            ? t.embedKind!
+            : "track";
+          const safeAudio = sanitizeMediaPath(t.audioUrl) || null;
           ins.run(
             safeId,
             uid,
             safeTitle,
             sanitizeText(t.artist, 40) || "Artist",
             safeSpotify,
+            safeKind,
+            safeAudio,
             i
           );
         });
@@ -388,7 +433,10 @@ export async function PUT(request: Request) {
           const safeText = sanitizeText(body.note.text, 80);
           if (safeText) {
             const now = Date.now();
-            const createdAt = Math.min(now, Math.max(now - NOTE_DURATION_MS, Number(body.note.createdAt) || now));
+            const createdAt = Math.min(
+              now,
+              Math.max(now - NOTE_DURATION_MS, Number(body.note.createdAt) || now)
+            );
             const maxExpiry = createdAt + NOTE_DURATION_MS;
             const expiresAt = Math.min(
               maxExpiry,
@@ -406,8 +454,15 @@ export async function PUT(request: Request) {
               body.note.track?.spotifyId && /^[a-zA-Z0-9]{22}$/.test(body.note.track.spotifyId)
                 ? body.note.track.spotifyId
                 : null;
+            const safeKind = ["track", "playlist", "album", "audio"].includes(
+              body.note.track?.embedKind ?? ""
+            )
+              ? body.note.track!.embedKind!
+              : "track";
+            const safeAudio = sanitizeMediaPath(body.note.track?.audioUrl) || null;
+
             db.prepare(
-              "INSERT INTO notes (id, owner_id, text, track_title, track_artist, spotify_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+              "INSERT INTO notes (id, owner_id, text, track_title, track_artist, spotify_id, embed_kind, audio_url, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             ).run(
               safeNoteId,
               uid,
@@ -415,6 +470,8 @@ export async function PUT(request: Request) {
               body.note.track?.title ? sanitizeText(body.note.track.title, 60) : null,
               body.note.track?.artist ? sanitizeText(body.note.track.artist, 40) : null,
               safeSpotify,
+              safeKind,
+              safeAudio,
               createdAt,
               expiresAt
             );
@@ -426,14 +483,15 @@ export async function PUT(request: Request) {
         const usedIds = new Set<string>();
         db.prepare("DELETE FROM highlights WHERE owner_id = ?").run(uid);
         const ins = db.prepare(
-          "INSERT INTO highlights (id, owner_id, label, image_url, caption, position) VALUES (?, ?, ?, ?, ?, ?)"
+          "INSERT INTO highlights (id, owner_id, label, image_url, media_kind, caption, position) VALUES (?, ?, ?, ?, ?, ?, ?)"
         );
         body.highlights.slice(0, 20).forEach((h, i) => {
-          const safeImg = sanitizeImageUrl(h.imageUrl);
+          const safeMedia = sanitizeMediaPath(h.imageUrl);
           const safeLabel = sanitizeText(h.label, 24);
-          if (!safeImg || !safeLabel) return;
+          if (!safeMedia || !safeLabel) return;
           const safeId = ensureOwnedRowId(db, "highlights", h.id, uid, "hl", usedIds);
-          ins.run(safeId, uid, safeLabel, safeImg, sanitizeText(h.caption, 80), i);
+          const safeKind = h.mediaKind === "video" ? "video" : "image";
+          ins.run(safeId, uid, safeLabel, safeMedia, safeKind, sanitizeText(h.caption, 80), i);
         });
       }
 

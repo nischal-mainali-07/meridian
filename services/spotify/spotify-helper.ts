@@ -1,23 +1,52 @@
+export type SpotifyEntityKind = "track" | "playlist" | "album";
+
+export interface ParsedSpotifyRef {
+  id: string;
+  kind: SpotifyEntityKind;
+}
+
 /**
- * Extracts a safe Spotify track ID from a share URL or URI.
- * Note: Spotify API search & token exchange happen ONLY in /app/api/spotify/route.ts
- * so SPOTIFY_CLIENT_SECRET is never exposed to the browser.
+ * Extracts a validated Spotify track, playlist, or album ID from a share URL or URI.
+ * Supports regional paths such as /intl-en/track/<id>.
  */
-export function extractSpotifyTrackId(input: string): string | null {
+export function parseSpotifyUrl(input: string): ParsedSpotifyRef | null {
   const trimmed = input.trim();
-  const uriMatch = trimmed.match(/^spotify:track:([a-zA-Z0-9]{22})$/);
-  if (uriMatch) return uriMatch[1];
+  if (!trimmed) return null;
+
+  const uriMatch = trimmed.match(/^spotify:(track|playlist|album):([a-zA-Z0-9]{22})$/);
+  if (uriMatch) {
+    return {
+      kind: uriMatch[1] as SpotifyEntityKind,
+      id: uriMatch[2],
+    };
+  }
+
   try {
     const url = new URL(trimmed);
     if (!url.hostname.endsWith("spotify.com")) return null;
-    const match = url.pathname.match(/\/track\/([a-zA-Z0-9]{22})/);
-    return match ? match[1] : null;
+    const match = url.pathname.match(
+      /\/(?:intl-[a-zA-Z-]+\/)?(track|playlist|album)\/([a-zA-Z0-9]{22})/
+    );
+    if (!match) return null;
+    return {
+      kind: match[1] as SpotifyEntityKind,
+      id: match[2],
+    };
   } catch {
     return null;
   }
 }
 
-export function buildSpotifyEmbedUrl(spotifyId: string): string | null {
+export function extractSpotifyTrackId(input: string): string | null {
+  return parseSpotifyUrl(input)?.id ?? null;
+}
+
+export function buildSpotifyEmbedUrl(
+  spotifyId: string,
+  kind: SpotifyEntityKind | string = "track"
+): string | null {
   if (!/^[a-zA-Z0-9]{22}$/.test(spotifyId)) return null;
-  return `https://open.spotify.com/embed/track/${spotifyId}?utm_source=generator&theme=0`;
+  const safeKind: SpotifyEntityKind =
+    kind === "playlist" || kind === "album" ? kind : "track";
+  return `https://open.spotify.com/embed/${safeKind}/${spotifyId}?utm_source=generator&theme=0`;
 }

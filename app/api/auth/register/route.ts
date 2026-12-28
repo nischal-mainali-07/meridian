@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
-import { attachSessionCookie, createSessionToken } from "@/services/database-auth/auth";
 import { getDb, hashPassword, runInTransaction } from "@/services/database-auth/local-db";
 import { checkRateLimit } from "@/services/database-auth/rate-limit";
+import { issueVerificationChallenge } from "@/services/database-auth/verification";
 import { generateAvatarDataUrl, sanitizeText } from "@/shared/utils/security";
 
 const USERNAME_RE = /^[a-z0-9](?:[a-z0-9._-]{1,22}[a-z0-9])?$/;
@@ -69,11 +69,14 @@ export async function POST(request: Request) {
     const db = getDb();
 
     const emailExists = db
-      .prepare("SELECT id FROM users WHERE lower(email) = lower(?)")
-      .get(email);
+      .prepare("SELECT handle FROM users WHERE lower(email) = lower(?)")
+      .get(email) as { handle: string } | undefined;
     if (emailExists) {
       return NextResponse.json(
-        { ok: false, message: "An account with this email already exists." },
+        {
+          ok: false,
+          message: `An account (${emailExists.handle}) already uses this email. Use "Forgot password?" on Sign In to recover it.`,
+        },
         { status: 409 }
       );
     }
@@ -95,8 +98,8 @@ export async function POST(request: Request) {
 
     runInTransaction(db, () => {
       db.prepare(
-        `INSERT INTO users (id, email, password_hash, name, handle, role, bio, avatar_url, posts_count, followers_count, following_count, protected_mode, layout_mode, drift_theme, drift_enabled, created_at)
-         VALUES (?, ?, ?, ?, ?, 'CREATOR', ?, ?, 0, '0', 0, 1, 'messy', 'water', 1, ?)`
+        `INSERT INTO users (id, email, password_hash, name, handle, role, bio, avatar_url, posts_count, followers_count, following_count, protected_mode, layout_mode, drift_theme, drift_enabled, email_verified, created_at)
+         VALUES (?, ?, ?, ?, ?, 'CREATOR', ?, ?, 0, '0', 0, 1, 'messy', 'water', 1, 0, ?)`
       ).run(
         userId,
         email,
@@ -120,13 +123,23 @@ export async function POST(request: Request) {
       db.prepare(`INSERT INTO user_settings (user_id) VALUES (?)`).run(userId);
     });
 
-    const token = createSessionToken(userId);
-    const res = NextResponse.json({
+    const challenge = await issueVerificationChallenge(
+      db,
+      userId,
+      email,
+      "signup_verify"
+    );
+
+    return NextResponse.json({
       ok: true,
-      user: { id: userId, email, name, handle, role: "CREATOR", avatarUrl: defaultAvatar },
+      requiresVerification: true,
+      purpose: "signup_verify",
+      challengeId: challenge.challengeId,
+      maskedEmail: challenge.maskedEmail,
+      handle,
+      deliveredByEmail: challenge.deliveredByEmail,
+      previewCode: challenge.previewCode,
     });
-    attachSessionCookie(res, token, request);
-    return res;
   } catch {
     return NextResponse.json(
       { ok: false, message: "Could not create your account right now." },

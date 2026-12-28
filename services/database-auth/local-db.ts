@@ -72,6 +72,25 @@ export function runInTransaction<T>(db: DatabaseSync, fn: () => T): T {
   }
 }
 
+/** Checks whether either user has blocked the other. */
+export function isBlockedBetween(
+  db: DatabaseSync,
+  userA: string,
+  userB: string
+): boolean {
+  if (!userA || !userB || userA === userB) return false;
+  return Boolean(
+    db
+      .prepare(
+        `SELECT 1 FROM blocked_users
+         WHERE (blocker_id = ? AND blocked_id = ?)
+            OR (blocker_id = ? AND blocked_id = ?)
+         LIMIT 1`
+      )
+      .get(userA, userB, userB, userA)
+  );
+}
+
 /** Checks whether `viewerId` is allowed to view content owned by `ownerId`. */
 export function canViewUserContent(
   db: DatabaseSync,
@@ -80,6 +99,7 @@ export function canViewUserContent(
 ): boolean {
   if (!ownerId) return true;
   if (viewerId && viewerId === ownerId) return true;
+  if (viewerId && isBlockedBetween(db, viewerId, ownerId)) return false;
   const setting = db
     .prepare("SELECT private_profile FROM user_settings WHERE user_id = ?")
     .get(ownerId) as { private_profile: number } | undefined;
@@ -108,10 +128,14 @@ export function cleanupOrphanedMediaFile(db: DatabaseSync, mediaUrl?: string | n
         (SELECT COUNT(*) FROM vision_photos WHERE image_url = ?) +
         (SELECT COUNT(*) FROM feed_posts WHERE image_url = ?) +
         (SELECT COUNT(*) FROM stories WHERE image_url = ?) +
-        (SELECT COUNT(*) FROM reels WHERE media_url = ?)
+        (SELECT COUNT(*) FROM reels WHERE media_url = ?) +
+        (SELECT COUNT(*) FROM tracks WHERE audio_url = ?) +
+        (SELECT COUNT(*) FROM notes WHERE audio_url = ?)
       ) AS total`
     )
     .get(
+      canonicalUrl,
+      canonicalUrl,
       canonicalUrl,
       canonicalUrl,
       canonicalUrl,
@@ -460,7 +484,56 @@ export function getDb(): DatabaseSync {
       created_at INTEGER NOT NULL,
       FOREIGN KEY (reel_id) REFERENCES reels(id) ON DELETE CASCADE
     );
+
+    CREATE TABLE IF NOT EXISTS auth_verifications (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      purpose TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      expires_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS feed_comment_likes (
+      comment_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (comment_id, user_id),
+      FOREIGN KEY (comment_id) REFERENCES feed_comments(id) ON DELETE CASCADE,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS blocked_users (
+      blocker_id TEXT NOT NULL,
+      blocked_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (blocker_id, blocked_id),
+      FOREIGN KEY (blocker_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY (blocked_id) REFERENCES users(id) ON DELETE CASCADE
+    );
   `);
+
+  const ensureCol = (table: string, col: string, ddl: string) => {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === col)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl};`);
+    }
+  };
+
+  ensureCol("users", "email_verified", "INTEGER NOT NULL DEFAULT 1");
+  ensureCol("stories", "media_kind", "TEXT NOT NULL DEFAULT 'image'");
+  ensureCol("highlights", "media_kind", "TEXT NOT NULL DEFAULT 'image'");
+  ensureCol("tracks", "embed_kind", "TEXT NOT NULL DEFAULT 'track'");
+  ensureCol("tracks", "audio_url", "TEXT");
+  ensureCol("notes", "embed_kind", "TEXT NOT NULL DEFAULT 'track'");
+  ensureCol("notes", "audio_url", "TEXT");
+  ensureCol("feed_comments", "parent_id", "TEXT");
+  ensureCol("feed_comments", "author_id", "TEXT NOT NULL DEFAULT ''");
+  ensureCol("user_settings", "allow_comments", "TEXT NOT NULL DEFAULT 'everyone'");
+  ensureCol("user_settings", "allow_messages", "TEXT NOT NULL DEFAULT 'everyone'");
+  ensureCol("user_settings", "show_activity", "INTEGER NOT NULL DEFAULT 1");
 
   // Safe column migrations for pre-existing channels tables
   const channelCols = db.prepare("PRAGMA table_info(channels)").all() as Array<{ name: string }>;
@@ -501,6 +574,9 @@ export function getDb(): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_stories_expires ON stories(expires_at, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_reels_created ON reels(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_reel_comments_reel ON reel_comments(reel_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_auth_verif_user ON auth_verifications(user_id, purpose);
+    CREATE INDEX IF NOT EXISTS idx_blocked_blocker ON blocked_users(blocker_id);
+    CREATE INDEX IF NOT EXISTS idx_blocked_target ON blocked_users(blocked_id);
   `);
 
   if (process.env.SEED_DEMO_DATA !== "false") {

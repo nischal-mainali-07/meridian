@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
   Camera,
+  ListMusic,
   Music,
   Pause,
   Pencil,
@@ -10,6 +11,7 @@ import {
   Plus,
   ShieldCheck,
   Trash2,
+  X,
 } from "lucide-react";
 import type {
   ProfileInfo,
@@ -18,7 +20,7 @@ import type {
   ViewMode,
 } from "@/shared/utils/types";
 import { formatTimeLeft, isNoteActive } from "@/shared/utils/security";
-import { buildSpotifyEmbedUrl } from "@/services/spotify/spotify-helper";
+import { useMusicPlayer } from "@/shared/context/MusicContext";
 
 interface ProfileHeroProps {
   profile: ProfileInfo;
@@ -26,9 +28,7 @@ interface ProfileHeroProps {
   activeNote: ProfileNote | null;
   tracks: Track[];
   currentTrackId: string | null;
-  isPlaying: boolean;
   onSelectTrack: (id: string) => void;
-  onTogglePlay: () => void;
   onOpenAddMusic: () => void;
   onDeleteTrack: (id: string) => void;
   onOpenEditProfile: () => void;
@@ -43,9 +43,7 @@ export function ProfileHero({
   activeNote,
   tracks,
   currentTrackId,
-  isPlaying,
   onSelectTrack,
-  onTogglePlay,
   onOpenAddMusic,
   onDeleteTrack,
   onOpenEditProfile,
@@ -57,20 +55,48 @@ export function ProfileHero({
   const [nowTs, setNowTs] = useState<number | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
 
+  const {
+    currentTrack: globalTrack,
+    isPlaying: globalPlaying,
+    playTrack,
+    togglePlay,
+    stopMusic,
+  } = useMusicPlayer();
+
   useEffect(() => {
     setNowTs(Date.now());
     const id = window.setInterval(() => setNowTs(Date.now()), 30_000);
     return () => window.clearInterval(id);
   }, []);
 
-  const currentTrack = tracks.find((t) => t.id === currentTrackId) ?? tracks[0];
-  const showNote = Boolean(
-    activeNote && (nowTs === null ? activeNote.expiresAt > 0 : isNoteActive(activeNote.expiresAt, nowTs))
+  const selectedProfileTrack =
+    tracks.find((t) => t.id === currentTrackId) ?? tracks[0] ?? null;
+  const isThisProfilePlaying = Boolean(
+    globalTrack && tracks.some((t) => t.id === globalTrack.id) && globalPlaying
   );
-  const spotifyEmbed =
-    isPlaying && currentTrack?.spotifyId
-      ? buildSpotifyEmbedUrl(currentTrack.spotifyId)
-      : null;
+  const displayedTrack =
+    globalTrack && tracks.some((t) => t.id === globalTrack.id)
+      ? globalTrack
+      : selectedProfileTrack;
+
+  const showNote = Boolean(
+    activeNote &&
+      (nowTs === null
+        ? activeNote.expiresAt > 0
+        : isNoteActive(activeNote.expiresAt, nowTs))
+  );
+
+  const handlePlayButton = () => {
+    if (!displayedTrack) {
+      if (viewMode === "owner") onOpenAddMusic();
+      return;
+    }
+    if (globalTrack && globalTrack.id === displayedTrack.id) {
+      togglePlay();
+    } else {
+      playTrack(displayedTrack, tracks, profile.handle);
+    }
+  };
 
   return (
     <div className="flex flex-col justify-between gap-6">
@@ -106,16 +132,25 @@ export function ProfileHero({
                 )}
               </div>
               <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[9px] uppercase tracking-wider text-neutral-400">
-                <span className="flex min-w-0 items-center gap-1 truncate text-[var(--accent)]">
-                  {activeNote.track ? (
-                    <>
-                      <Music className="h-2.5 w-2.5 shrink-0" />
-                      <span className="truncate">{activeNote.track.title}</span>
-                    </>
-                  ) : (
-                    "24h Note"
-                  )}
-                </span>
+                {activeNote.track ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      playTrack(
+                        activeNote.track!,
+                        tracks.length > 0 ? tracks : [activeNote.track!],
+                        profile.handle
+                      )
+                    }
+                    title="Click to play note song"
+                    className="flex min-w-0 items-center gap-1 truncate text-[var(--accent)] hover:underline"
+                  >
+                    <Music className="h-2.5 w-2.5 shrink-0" />
+                    <span className="truncate">{activeNote.track.title}</span>
+                  </button>
+                ) : (
+                  <span className="text-[var(--accent)]">24h Note</span>
+                )}
                 <span className="shrink-0">
                   {nowTs !== null ? formatTimeLeft(activeNote.expiresAt, nowTs) : "24h"}
                 </span>
@@ -228,23 +263,17 @@ export function ProfileHero({
         </button>
       )}
 
-      {/* Single-Row Music Bar */}
+      {/* Single-Row Music & Playlist Bar (Continues Playing Across All Tabs!) */}
       <div className="relative">
-        <div className="glass-panel flex items-center gap-3 rounded-2xl px-3 py-2.5">
+        <div className="glass-panel flex items-center gap-2.5 rounded-2xl px-3 py-2.5">
           <button
             type="button"
-            onClick={
-              currentTrack
-                ? onTogglePlay
-                : viewMode === "owner"
-                ? onOpenAddMusic
-                : undefined
-            }
-            aria-label={isPlaying ? "Pause music" : "Play music"}
+            onClick={handlePlayButton}
+            aria-label={isThisProfilePlaying ? "Pause music" : "Play music"}
             className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#0b0c10] transition hover:scale-105"
             style={{ backgroundColor: "var(--accent)" }}
           >
-            {isPlaying ? (
+            {isThisProfilePlaying ? (
               <Pause className="h-4 w-4 fill-current" />
             ) : (
               <Play className="h-4 w-4 translate-x-0.5 fill-current" />
@@ -253,36 +282,52 @@ export function ProfileHero({
 
           <button
             type="button"
-            onClick={
-              viewMode === "owner"
-                ? onOpenAddMusic
-                : () => setPlaylistOpen((v) => !v)
-            }
+            onClick={() => {
+              if (displayedTrack) {
+                playTrack(displayedTrack, tracks, profile.handle);
+              } else if (viewMode === "owner") {
+                onOpenAddMusic();
+              }
+            }}
             className="flex min-w-0 flex-1 items-center gap-2 text-left"
           >
             <Music className="h-4 w-4 shrink-0 text-[var(--accent)]" />
             <span className="truncate text-sm text-neutral-100">
-              {currentTrack
-                ? `${currentTrack.title} — ${currentTrack.artist}`
+              {displayedTrack
+                ? `${displayedTrack.title} — ${displayedTrack.artist}`
                 : viewMode === "owner"
-                ? "Add music — Spotify track link"
-                : "No tracks added"}
+                ? "Add song & playlist to your profile"
+                : "No music added yet"}
             </span>
           </button>
 
           <button
             type="button"
             onClick={() => setPlaylistOpen((v) => !v)}
-            className="shrink-0 rounded-full border border-white/10 bg-white/5 px-3 py-1.5 font-mono text-[10px] uppercase tracking-wider text-neutral-300 transition hover:bg-white/10 hover:text-white"
+            className="flex shrink-0 items-center gap-1.5 rounded-full border border-white/10 bg-white/5 px-3 py-1.5 font-mono text-[10px] uppercase tracking-wider text-neutral-300 transition hover:bg-white/10 hover:text-white"
           >
+            <ListMusic className="h-3 w-3 text-[var(--accent)]" />
             Playlist · {tracks.length}
           </button>
+
+          {isThisProfilePlaying && (
+            <button
+              type="button"
+              onClick={stopMusic}
+              title="End music"
+              aria-label="End music"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/15 bg-white/8 text-neutral-300 transition hover:bg-red-500/20 hover:text-red-200"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
 
           {viewMode === "owner" && (
             <button
               type="button"
               onClick={onOpenAddMusic}
-              aria-label="Add Spotify track"
+              title="Add song & playlist"
+              aria-label="Add song and playlist"
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/15 text-neutral-200 transition hover:bg-white/10"
             >
               <Plus className="h-4 w-4" />
@@ -295,37 +340,48 @@ export function ProfileHero({
           <div className="glass-panel absolute left-0 right-0 top-full z-20 mt-2 rounded-2xl p-2 shadow-2xl">
             {tracks.length === 0 ? (
               <p className="px-3 py-2 text-xs text-neutral-400">
-                No tracks saved yet.
+                No songs or playlists saved yet.
               </p>
             ) : (
-              <ul className="space-y-1">
+              <ul className="max-h-60 space-y-1 overflow-y-auto">
                 {tracks.map((track) => {
-                  const active = track.id === currentTrack?.id;
+                  const active =
+                    (globalTrack?.id ?? displayedTrack?.id) === track.id;
                   return (
                     <li
                       key={track.id}
                       className={`flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-sm transition ${
-                        active ? "bg-white/10 text-white" : "text-neutral-300 hover:bg-white/5"
+                        active
+                          ? "bg-white/12 text-white"
+                          : "text-neutral-300 hover:bg-white/5"
                       }`}
                     >
                       <button
                         type="button"
                         onClick={() => {
                           onSelectTrack(track.id);
+                          playTrack(track, tracks, profile.handle);
                           setPlaylistOpen(false);
                         }}
                         className="flex min-w-0 flex-1 items-center gap-2 text-left"
                       >
                         <Music className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
                         <span className="truncate">{track.title}</span>
-                        <span className="truncate text-xs text-neutral-400">
-                          {track.artist}
+                        <span className="shrink-0 rounded-full bg-white/8 px-2 py-0.5 font-mono text-[9px] uppercase text-neutral-400">
+                          {track.embedKind === "playlist"
+                            ? "Spotify Playlist"
+                            : track.embedKind === "album"
+                            ? "Album"
+                            : track.artist}
                         </span>
                       </button>
                       {viewMode === "owner" && (
                         <button
                           type="button"
-                          onClick={() => onDeleteTrack(track.id)}
+                          onClick={() => {
+                            if (globalTrack?.id === track.id) stopMusic();
+                            onDeleteTrack(track.id);
+                          }}
                           aria-label={`Remove ${track.title}`}
                           className="rounded p-1 text-neutral-500 transition hover:text-red-400"
                         >
@@ -337,21 +393,6 @@ export function ProfileHero({
                 })}
               </ul>
             )}
-          </div>
-        )}
-
-        {/* Compact Spotify Embed when playing */}
-        {spotifyEmbed && (
-          <div className="mt-3 overflow-hidden rounded-xl border border-white/10 bg-black/40">
-            <iframe
-              src={spotifyEmbed}
-              width="100%"
-              height="80"
-              allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture"
-              loading="lazy"
-              title="Spotify track preview"
-              className="block border-0"
-            />
           </div>
         )}
       </div>

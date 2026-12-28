@@ -5,6 +5,7 @@ import {
   cleanupOrphanedMediaFile,
   createNotification,
   getDb,
+  isBlockedBetween,
 } from "@/services/database-auth/local-db";
 import { sanitizeImageUrl, sanitizeText } from "@/shared/utils/security";
 
@@ -28,15 +29,22 @@ export async function GET() {
        FROM reels r
        LEFT JOIN users u ON u.id = r.owner_id
        LEFT JOIN user_settings us ON us.user_id = r.owner_id
-       WHERE r.owner_id = ?
-          OR COALESCE(us.private_profile, 0) = 0
-          OR EXISTS (
-            SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = r.owner_id
-          )
+       WHERE NOT EXISTS (
+               SELECT 1 FROM blocked_users bu
+               WHERE (bu.blocker_id = ? AND bu.blocked_id = r.owner_id)
+                  OR (bu.blocker_id = r.owner_id AND bu.blocked_id = ?)
+             )
+         AND (
+               r.owner_id = ?
+               OR COALESCE(us.private_profile, 0) = 0
+               OR EXISTS (
+                 SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = r.owner_id
+               )
+             )
        ORDER BY r.created_at DESC
        LIMIT 60`
     )
-    .all(uid, uid) as Array<Record<string, unknown>>;
+    .all(uid, uid, uid, uid) as Array<Record<string, unknown>>;
 
   if (rows.length === 0) {
     return NextResponse.json({ ok: true, reels: [] });
@@ -268,6 +276,34 @@ export async function POST(request: Request) {
         .prepare("SELECT owner_id FROM reels WHERE id = ?")
         .get(body.reelId) as { owner_id: string } | undefined;
       if (!reel) return NextResponse.json({ ok: false }, { status: 404 });
+      if (isBlockedBetween(db, session.id, reel.owner_id)) {
+        return NextResponse.json({ ok: false }, { status: 403 });
+      }
+      if (reel.owner_id !== session.id) {
+        const setting = db
+          .prepare("SELECT COALESCE(allow_comments, 'everyone') AS allow_comments FROM user_settings WHERE user_id = ?")
+          .get(reel.owner_id) as { allow_comments: string } | undefined;
+        const policy = setting?.allow_comments ?? "everyone";
+        if (policy === "none") {
+          return NextResponse.json(
+            { ok: false, message: "Comments are turned off for this reel." },
+            { status: 403 }
+          );
+        }
+        if (policy === "followers") {
+          const isFollower = Boolean(
+            db
+              .prepare("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?")
+              .get(session.id, reel.owner_id)
+          );
+          if (!isFollower) {
+            return NextResponse.json(
+              { ok: false, message: "Only followers can comment on this reel." },
+              { status: 403 }
+            );
+          }
+        }
+      }
 
       const text = sanitizeText(body.comment ?? "", 240);
       if (!text) return NextResponse.json({ ok: false }, { status: 400 });

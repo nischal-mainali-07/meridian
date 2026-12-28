@@ -20,6 +20,8 @@ import {
 } from "lucide-react";
 import { AppShell } from "@/shared/components/AppShell";
 import { Modal } from "@/shared/components/Modal";
+import { useMusicPlayer } from "@/shared/context/MusicContext";
+import type { TrackEmbedKind } from "@/shared/utils/types";
 
 interface ChatMessage {
   id: string;
@@ -51,6 +53,10 @@ interface ActiveNote {
   id: string;
   text: string;
   trackTitle: string | null;
+  trackArtist?: string | null;
+  spotifyId?: string | null;
+  embedKind?: TrackEmbedKind;
+  audioUrl?: string | null;
   handle: string;
   name: string;
   avatarUrl: string;
@@ -79,6 +85,7 @@ function formatMessageTime(msg: ChatMessage, hydrated: boolean): string {
 }
 
 export function MessagingClient({ initialChannelId }: { initialChannelId?: string }) {
+  const { playTrack } = useMusicPlayer();
   const [channels, setChannels] = useState<Channel[]>([]);
   const [notes, setNotes] = useState<ActiveNote[]>([]);
   const [directory, setDirectory] = useState<DirectoryUser[]>([]);
@@ -451,28 +458,60 @@ export function MessagingClient({ initialChannelId }: { initialChannelId?: strin
             </div>
 
             {notes.length > 0 && (
-              <div className="highlights-scroll flex gap-4 overflow-x-auto pb-1 pt-6">
+              <div className="highlights-scroll flex gap-4 overflow-x-auto pb-1 pt-7">
                 {notes.map((n) => (
-                  <Link
+                  <div
                     key={n.id}
-                    href={`/profile?handle=${encodeURIComponent(n.handle)}`}
                     className="relative flex shrink-0 flex-col items-center gap-1"
                   >
-                    <span className="absolute -top-5 max-w-[100px] truncate whitespace-nowrap rounded-xl border border-white/15 bg-[#1a1c24] px-2 py-0.5 text-[9px] text-neutral-200 shadow-lg">
-                      {n.trackTitle && (
+                    {n.trackTitle && (n.spotifyId || n.audioUrl) ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          playTrack(
+                            {
+                              id: `note-${n.id}`,
+                              title: n.trackTitle!,
+                              artist: n.trackArtist || n.handle,
+                              spotifyId: n.spotifyId ?? undefined,
+                              embedKind: n.embedKind ?? "track",
+                              audioUrl: n.audioUrl ?? undefined,
+                            },
+                            undefined,
+                            n.handle
+                          )
+                        }
+                        title={`Play ${n.trackTitle}`}
+                        className="absolute -top-6 z-10 max-w-[112px] truncate whitespace-nowrap rounded-xl border border-white/15 bg-[#1a1c24] px-2 py-0.5 text-[9px] text-neutral-100 shadow-lg transition hover:border-[var(--accent)]"
+                      >
                         <Music className="mr-0.5 inline h-2.5 w-2.5 text-[var(--accent)]" />
-                      )}
-                      {n.trackTitle ?? n.text}
-                    </span>
-                    <img
-                      src={n.avatarUrl}
-                      alt={n.name}
-                      className="h-14 w-14 rounded-full border border-white/15 object-cover"
-                    />
-                    <span className="max-w-[64px] truncate text-[10px] text-neutral-400">
-                      {n.handle === me?.handle ? "Your note" : n.name.split(" ")[0]}
-                    </span>
-                  </Link>
+                        {n.trackTitle}
+                      </button>
+                    ) : (
+                      <Link
+                        href={`/profile?handle=${encodeURIComponent(n.handle)}`}
+                        className="absolute -top-6 z-10 max-w-[112px] truncate whitespace-nowrap rounded-xl border border-white/15 bg-[#1a1c24] px-2 py-0.5 text-[9px] text-neutral-200 shadow-lg"
+                      >
+                        {n.trackTitle && (
+                          <Music className="mr-0.5 inline h-2.5 w-2.5 text-[var(--accent)]" />
+                        )}
+                        {n.trackTitle ?? n.text}
+                      </Link>
+                    )}
+                    <Link
+                      href={`/profile?handle=${encodeURIComponent(n.handle)}`}
+                      className="flex flex-col items-center gap-1"
+                    >
+                      <img
+                        src={n.avatarUrl}
+                        alt={n.name}
+                        className="h-14 w-14 rounded-full border border-white/15 object-cover"
+                      />
+                      <span className="max-w-[64px] truncate text-[10px] text-neutral-400">
+                        {n.handle === me?.handle ? "Your note" : n.name.split(" ")[0]}
+                      </span>
+                    </Link>
+                  </div>
                 ))}
               </div>
             )}

@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { ThemeProvider } from "@/shared/context/ThemeContext";
+import { MusicPlayerProvider } from "@/shared/context/MusicContext";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -28,7 +29,9 @@ export default function RootLayout({
         />
       </head>
       <body className="min-h-screen bg-[#0c0d10] font-sans text-neutral-100 antialiased selection:bg-[var(--accent)]/30">
-        <ThemeProvider>{children}</ThemeProvider>
+        <ThemeProvider>
+          <MusicPlayerProvider>{children}</MusicPlayerProvider>
+        </ThemeProvider>
       </body>
     </html>
   );

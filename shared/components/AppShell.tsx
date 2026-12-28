@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { useMoodTheme } from "@/shared/context/ThemeContext";
+import { useMusicPlayer } from "@/shared/context/MusicContext";
 import { Modal } from "@/shared/components/Modal";
 
 interface AppShellProps {
@@ -58,6 +59,7 @@ export function AppShell({
   const pathname = usePathname();
   const router = useRouter();
   const { theme, resetMoodTheme } = useMoodTheme();
+  const { stopMusic } = useMusicPlayer();
 
   const [me, setMe] = useState<MeUser | null>(null);
   const [notifs, setNotifs] = useState<NotifItem[]>([]);
@@ -142,6 +144,7 @@ export function AppShell({
   };
 
   const handleLogout = async () => {
+    stopMusic();
     await fetch("/api/auth/logout", { method: "POST" });
     resetMoodTheme();
     setMoreOpen(false);
