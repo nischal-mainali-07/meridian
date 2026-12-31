@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/services/database-auth/auth";
+import { checkRateLimit } from "@/services/database-auth/rate-limit";
 import { parseSpotifyUrl } from "@/services/spotify/spotify-helper";
 import { sanitizeText } from "@/shared/utils/security";
 
@@ -11,6 +12,14 @@ export async function GET(request: Request) {
   const session = await getSessionUser();
   if (!session) {
     return NextResponse.json({ ok: false }, { status: 401 });
+  }
+
+  const rl = checkRateLimit(request, "music_resolve", 30, 60 * 1000, session.id);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { ok: false, message: "Too many metadata lookups. Wait a moment." },
+      { status: 429 }
+    );
   }
 
   const { searchParams } = new URL(request.url);

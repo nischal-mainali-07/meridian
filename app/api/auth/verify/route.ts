@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
-import { attachSessionCookie, createSessionToken } from "@/services/database-auth/auth";
+import {
+  attachSessionCookie,
+  createSessionToken,
+  isCrossOriginWrite,
+} from "@/services/database-auth/auth";
 import { getDb } from "@/services/database-auth/local-db";
 import { checkRateLimit } from "@/services/database-auth/rate-limit";
 import {
@@ -9,6 +13,9 @@ import {
 } from "@/services/database-auth/verification";
 
 export async function POST(request: Request) {
+  if (isCrossOriginWrite(request)) {
+    return NextResponse.json({ ok: false, message: "Forbidden origin." }, { status: 403 });
+  }
   const rl = checkRateLimit(request, "auth_verify", 15, 5 * 60 * 1000);
   if (!rl.allowed) {
     return NextResponse.json(

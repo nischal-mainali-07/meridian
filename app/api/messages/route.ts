@@ -1,12 +1,13 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
-import { getSessionUser } from "@/services/database-auth/auth";
+import { getSessionUser, isCrossOriginWrite } from "@/services/database-auth/auth";
 import {
   createNotification,
   getDb,
   isBlockedBetween,
   runInTransaction,
 } from "@/services/database-auth/local-db";
+import { checkRateLimit } from "@/services/database-auth/rate-limit";
 import { sanitizeText } from "@/shared/utils/security";
 
 interface ChannelRow {
@@ -21,6 +22,8 @@ interface ChannelRow {
   peer_a_id: string;
   peer_b_id: string;
 }
+
+const MAX_MESSAGES_PER_CHANNEL = 100;
 
 function isMutualFollow(db: ReturnType<typeof getDb>, userA: string, userB: string): boolean {
   if (!userA || !userB || userA === userB) return false;
@@ -48,6 +51,83 @@ function isChannelParticipant(
   return ch.peer_a_id === userId || ch.peer_b_id === userId;
 }
 
+function checkDmPolicy(
+  db: ReturnType<typeof getDb>,
+  senderId: string,
+  peerId: string,
+  peerHandle: string
+): { allowed: true } | { allowed: false; message: string } {
+  const peerSettings = db
+    .prepare(
+      "SELECT COALESCE(allow_messages, 'everyone') AS allow_messages FROM user_settings WHERE user_id = ?"
+    )
+    .get(peerId) as { allow_messages: string } | undefined;
+  const dmPolicy = peerSettings?.allow_messages ?? "everyone";
+
+  if (dmPolicy === "mutuals" && !isMutualFollow(db, senderId, peerId)) {
+    return {
+      allowed: false,
+      message: `${peerHandle} only accepts messages from mutual followers.`,
+    };
+  }
+  if (dmPolicy === "followers") {
+    const iFollowPeer = Boolean(
+      db
+        .prepare("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?")
+        .get(senderId, peerId)
+    );
+    if (!iFollowPeer) {
+      return {
+        allowed: false,
+        message: `Follow ${peerHandle} first to send a message.`,
+      };
+    }
+  }
+  return { allowed: true };
+}
+
+function getOrCreateDmChannel(
+  db: ReturnType<typeof getDb>,
+  senderId: string,
+  peer: { id: string; name: string; handle: string },
+  now: number
+): string {
+  const existing = db
+    .prepare(
+      `SELECT id FROM channels
+       WHERE kind = 'dm' AND ((peer_a_id = ? AND peer_b_id = ?) OR (peer_a_id = ? AND peer_b_id = ?))
+       LIMIT 1`
+    )
+    .get(senderId, peer.id, peer.id, senderId) as { id: string } | undefined;
+
+  if (existing) return existing.id;
+
+  const isMutual = isMutualFollow(db, senderId, peer.id);
+  const id = `dm-${crypto.randomUUID()}`;
+  runInTransaction(db, () => {
+    db.prepare(
+      `INSERT INTO channels (id, kind, name, subtitle, members, pinned_message, request_status, requester_id, peer_a_id, peer_b_id)
+       VALUES (?, 'dm', ?, ?, 2, '', ?, ?, ?, ?)`
+    ).run(
+      id,
+      peer.name,
+      peer.handle,
+      isMutual ? "accepted" : "pending",
+      isMutual ? "" : senderId,
+      senderId,
+      peer.id
+    );
+    db.prepare(
+      "INSERT OR IGNORE INTO channel_members (channel_id, user_id, joined_at) VALUES (?, ?, ?)"
+    ).run(id, senderId, now);
+    db.prepare(
+      "INSERT OR IGNORE INTO channel_members (channel_id, user_id, joined_at) VALUES (?, ?, ?)"
+    ).run(id, peer.id, now);
+  });
+
+  return id;
+}
+
 export async function GET() {
   const session = await getSessionUser();
   if (!session) {
@@ -64,7 +144,8 @@ export async function GET() {
          SELECT 1 FROM channel_members cm WHERE cm.channel_id = channels.id AND cm.user_id = ?
        ))
        OR (kind = 'dm' AND (peer_a_id = ? OR peer_b_id = ?))
-       ORDER BY CASE WHEN kind = 'dm' THEN 0 ELSE 1 END, rowid DESC`
+       ORDER BY CASE WHEN kind = 'dm' THEN 0 ELSE 1 END, rowid DESC
+       LIMIT 80`
     )
     .all(myId, myId, myId) as unknown as ChannelRow[];
 
@@ -75,14 +156,24 @@ export async function GET() {
   const channelIds = candidateChannels.map((c) => c.id);
   const placeholders = channelIds.map(() => "?").join(",");
 
+  // Bound per-channel payload using SQLite window function so 1,000-user channels never OOM
   const messages = db
     .prepare(
-      `SELECT id, channel_id, sender_name AS sender, body AS text, created_at AS createdAt
-       FROM messages
-       WHERE channel_id IN (${placeholders})
-       ORDER BY created_at ASC`
+      `SELECT id, channel_id, sender, text, createdAt
+       FROM (
+         SELECT id,
+                channel_id,
+                sender_name AS sender,
+                body AS text,
+                created_at AS createdAt,
+                ROW_NUMBER() OVER (PARTITION BY channel_id ORDER BY created_at DESC) AS rn
+         FROM messages
+         WHERE channel_id IN (${placeholders})
+       )
+       WHERE rn <= ?
+       ORDER BY createdAt ASC`
     )
-    .all(...channelIds) as Array<{
+    .all(...channelIds, MAX_MESSAGES_PER_CHANNEL) as Array<{
     id: string;
     channel_id: string;
     sender: string;
@@ -146,13 +237,19 @@ export async function GET() {
     }
 
     const peerId = ch.peer_a_id === myId ? ch.peer_b_id : ch.peer_a_id;
+    if (peerId && isBlockedBetween(db, myId, peerId)) {
+      continue;
+    }
+
     const peer = peerId
       ? (peerStmt.get(peerId) as
           | { id: string; name: string; handle: string; avatarUrl: string }
           | undefined)
       : undefined;
 
-    const isMutual = peer ? isMutualFollow(db, myId, peer.id) : false;
+    if (!peer) continue;
+
+    const isMutual = isMutualFollow(db, myId, peer.id);
     const hasHistory = chMsgs.length > 0;
     const isAccepted = ch.request_status === "accepted" || isMutual;
     const requesterId = ch.requester_id ?? "";
@@ -163,14 +260,14 @@ export async function GET() {
     formatted.push({
       id,
       kind,
-      name: peer?.name ?? ch.name,
-      subtitle: peer?.handle ?? ch.subtitle,
+      name: peer.name,
+      subtitle: peer.handle,
       members: 2,
       pinnedMessage: ch.pinned_message ?? "",
       isOwner: true,
-      peerAvatarUrl: peer?.avatarUrl ?? null,
-      peerHandle: peer?.handle ?? null,
-      peerUserId: peer?.id ?? null,
+      peerAvatarUrl: peer.avatarUrl,
+      peerHandle: peer.handle,
+      peerUserId: peer.id,
       isMutual,
       isIncomingRequest,
       isOutgoingRequest: isOutgoingRequest || isDraftRequest,
@@ -183,16 +280,29 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
+  if (isCrossOriginWrite(request)) {
+    return NextResponse.json({ ok: false }, { status: 403 });
+  }
   const session = await getSessionUser();
   if (!session) {
     return NextResponse.json({ ok: false, message: "Sign in to send messages." }, { status: 401 });
   }
+
+  const rl = checkRateLimit(request, "messages_write", 60, 60 * 1000, session.id);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { ok: false, message: "Sending messages too quickly. Please wait a moment." },
+      { status: 429 }
+    );
+  }
+
   const db = getDb();
 
   try {
     const body = (await request.json()) as {
       action?:
         | "message"
+        | "shareToUser"
         | "createChannel"
         | "acceptRequest"
         | "deleteChannel"
@@ -249,7 +359,6 @@ export async function POST(request: Request) {
             .get(ch.id) as { c: number }
         ).c;
 
-        // Non-owner members leave the community cleanly without wiping it for other members
         if (ch.requester_id && ch.requester_id !== session.id && memberCount > 1) {
           db.prepare("DELETE FROM channel_members WHERE channel_id = ? AND user_id = ?").run(
             ch.id,
@@ -284,11 +393,23 @@ export async function POST(request: Request) {
           { status: 403 }
         );
       }
-      const targetExists = db
-        .prepare("SELECT id FROM users WHERE id = ?")
-        .get(body.targetUserId);
-      if (!targetExists) {
+      if (isBlockedBetween(db, session.id, body.targetUserId)) {
+        return NextResponse.json(
+          { ok: false, message: "Cannot add this account to the community." },
+          { status: 403 }
+        );
+      }
+
+      const targetUser = db
+        .prepare("SELECT id, handle FROM users WHERE id = ?")
+        .get(body.targetUserId) as { id: string; handle: string } | undefined;
+      if (!targetUser) {
         return NextResponse.json({ ok: false, message: "User not found." }, { status: 404 });
+      }
+
+      const policy = checkDmPolicy(db, session.id, targetUser.id, targetUser.handle);
+      if (!policy.allowed) {
+        return NextResponse.json({ ok: false, message: policy.message }, { status: 403 });
       }
 
       const alreadyMember = db
@@ -334,23 +455,102 @@ export async function POST(request: Request) {
       return NextResponse.json({ ok: true, pinnedMessage: pinned });
     }
 
+    // One-click Share to any followed/searched person (auto-creates DM channel if needed)
+    if (body.action === "shareToUser" && body.targetUserId) {
+      const text = sanitizeText(body.text ?? "", 800);
+      if (!text) {
+        return NextResponse.json({ ok: false, message: "Nothing to share." }, { status: 400 });
+      }
+      if (body.targetUserId === session.id) {
+        return NextResponse.json(
+          { ok: false, message: "Choose another person to share with." },
+          { status: 400 }
+        );
+      }
+      if (isBlockedBetween(db, session.id, body.targetUserId)) {
+        return NextResponse.json(
+          { ok: false, message: "Cannot share with this account." },
+          { status: 403 }
+        );
+      }
+      const peer = db
+        .prepare("SELECT id, name, handle FROM users WHERE id = ?")
+        .get(body.targetUserId) as { id: string; name: string; handle: string } | undefined;
+      if (!peer) {
+        return NextResponse.json({ ok: false, message: "User not found." }, { status: 404 });
+      }
+
+      const policy = checkDmPolicy(db, session.id, peer.id, peer.handle);
+      if (!policy.allowed) {
+        return NextResponse.json({ ok: false, message: policy.message }, { status: 403 });
+      }
+
+      const now = Date.now();
+      const channelId = getOrCreateDmChannel(db, session.id, peer, now);
+      const msgId = `m-${crypto.randomUUID()}`;
+      db.prepare(
+        "INSERT INTO messages (id, channel_id, sender_name, body, created_at) VALUES (?, ?, ?, ?, ?)"
+      ).run(msgId, channelId, session.handle, text, now);
+
+      const mutual = isMutualFollow(db, session.id, peer.id);
+      const chRow = db
+        .prepare("SELECT request_status, requester_id FROM channels WHERE id = ?")
+        .get(channelId) as { request_status: string; requester_id: string } | undefined;
+      const isAccepted = chRow?.request_status === "accepted" || mutual;
+
+      if (!isAccepted && chRow && chRow.requester_id && chRow.requester_id !== session.id) {
+        db.prepare("UPDATE channels SET request_status = 'accepted' WHERE id = ?").run(channelId);
+      }
+
+      createNotification(
+        db,
+        peer.id,
+        session.id,
+        session.handle,
+        "messages",
+        isAccepted
+          ? `shared with you: ${text.slice(0, 44)}`
+          : `sent you a message request: ${text.slice(0, 44)}`,
+        `/messaging-community?channel=${encodeURIComponent(channelId)}`
+      );
+
+      return NextResponse.json({ ok: true, channelId, messageId: msgId });
+    }
+
     if (body.action === "createChannel") {
       const name = sanitizeText(body.name ?? "", 40);
       const subtitle = sanitizeText(body.subtitle ?? "", 60);
-      if (!name) {
+      if (!name && !body.targetUserId) {
         return NextResponse.json({ ok: false, message: "Name required." }, { status: 400 });
       }
       const kind = body.kind === "dm" ? "dm" : "community";
       const now = Date.now();
 
       if (kind === "dm") {
-        const peer = db
-          .prepare(
-            "SELECT id, name, handle FROM users WHERE lower(handle) = lower(?) OR lower(name) = lower(?) LIMIT 1"
-          )
-          .get(subtitle || name, name) as
-          | { id: string; name: string; handle: string }
-          | undefined;
+        const handleLookup = subtitle.startsWith("@")
+          ? subtitle
+          : name.startsWith("@")
+          ? name
+          : "";
+        const peer = body.targetUserId
+          ? (db
+              .prepare("SELECT id, name, handle FROM users WHERE id = ?")
+              .get(body.targetUserId) as
+              | { id: string; name: string; handle: string }
+              | undefined)
+          : handleLookup
+          ? (db
+              .prepare("SELECT id, name, handle FROM users WHERE lower(handle) = lower(?) LIMIT 1")
+              .get(handleLookup) as
+              | { id: string; name: string; handle: string }
+              | undefined)
+          : (db
+              .prepare(
+                "SELECT id, name, handle FROM users WHERE lower(handle) = lower(?) OR lower(name) = lower(?) LIMIT 1"
+              )
+              .get(`@${name}`, name) as
+              | { id: string; name: string; handle: string }
+              | undefined);
 
         if (!peer) {
           return NextResponse.json({ ok: false, message: "User not found." }, { status: 404 });
@@ -368,65 +568,12 @@ export async function POST(request: Request) {
           );
         }
 
-        const peerSettings = db
-          .prepare("SELECT COALESCE(allow_messages, 'everyone') AS allow_messages FROM user_settings WHERE user_id = ?")
-          .get(peer.id) as { allow_messages: string } | undefined;
-        const dmPolicy = peerSettings?.allow_messages ?? "everyone";
-        if (dmPolicy === "mutuals" && !isMutualFollow(db, session.id, peer.id)) {
-          return NextResponse.json(
-            { ok: false, message: `${peer.handle} only accepts messages from mutual followers.` },
-            { status: 403 }
-          );
-        }
-        if (dmPolicy === "followers") {
-          const iFollowPeer = Boolean(
-            db
-              .prepare("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?")
-              .get(session.id, peer.id)
-          );
-          if (!iFollowPeer) {
-            return NextResponse.json(
-              { ok: false, message: `Follow ${peer.handle} first to send a message.` },
-              { status: 403 }
-            );
-          }
+        const policy = checkDmPolicy(db, session.id, peer.id, peer.handle);
+        if (!policy.allowed) {
+          return NextResponse.json({ ok: false, message: policy.message }, { status: 403 });
         }
 
-        const existing = db
-          .prepare(
-            `SELECT id FROM channels
-             WHERE kind = 'dm' AND ((peer_a_id = ? AND peer_b_id = ?) OR (peer_a_id = ? AND peer_b_id = ?))
-             LIMIT 1`
-          )
-          .get(session.id, peer.id, peer.id, session.id) as { id: string } | undefined;
-
-        if (existing) {
-          return NextResponse.json({ ok: true, id: existing.id });
-        }
-
-        const isMutual = isMutualFollow(db, session.id, peer.id);
-        const id = `dm-${crypto.randomUUID()}`;
-        runInTransaction(db, () => {
-          db.prepare(
-            `INSERT INTO channels (id, kind, name, subtitle, members, pinned_message, request_status, requester_id, peer_a_id, peer_b_id)
-             VALUES (?, 'dm', ?, ?, 2, '', ?, ?, ?, ?)`
-          ).run(
-            id,
-            peer.name,
-            peer.handle,
-            isMutual ? "accepted" : "pending",
-            isMutual ? "" : session.id,
-            session.id,
-            peer.id
-          );
-          db.prepare(
-            "INSERT OR IGNORE INTO channel_members (channel_id, user_id, joined_at) VALUES (?, ?, ?)"
-          ).run(id, session.id, now);
-          db.prepare(
-            "INSERT OR IGNORE INTO channel_members (channel_id, user_id, joined_at) VALUES (?, ?, ?)"
-          ).run(id, peer.id, now);
-        });
-
+        const id = getOrCreateDmChannel(db, session.id, peer, now);
         return NextResponse.json({ ok: true, id });
       }
 
@@ -487,7 +634,6 @@ export async function POST(request: Request) {
             "UPDATE channels SET requester_id = ?, request_status = 'pending' WHERE id = ?"
           ).run(session.id, body.channelId);
         } else if (ch.requester_id !== session.id) {
-          // Recipient replied directly -> treat request as accepted
           db.prepare("UPDATE channels SET request_status = 'accepted' WHERE id = ?").run(
             body.channelId
           );

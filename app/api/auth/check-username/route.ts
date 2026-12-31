@@ -1,9 +1,17 @@
 import { NextResponse } from "next/server";
 import { getDb } from "@/services/database-auth/local-db";
+import { checkRateLimit } from "@/services/database-auth/rate-limit";
 
 const USERNAME_RE = /^[a-z0-9](?:[a-z0-9._-]{1,22}[a-z0-9])?$/;
 
 export async function GET(request: Request) {
+  const rl = checkRateLimit(request, "check_username", 60, 60 * 1000);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { ok: false, valid: false, available: false, message: "Slow down a moment and try again." },
+      { status: 429 }
+    );
+  }
   const { searchParams } = new URL(request.url);
   const raw = (searchParams.get("u") ?? "").trim().replace(/^@+/, "").toLowerCase();
 

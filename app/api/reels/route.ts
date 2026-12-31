@@ -1,12 +1,13 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
-import { getSessionUser } from "@/services/database-auth/auth";
+import { getSessionUser, isCrossOriginWrite } from "@/services/database-auth/auth";
 import {
+  canViewUserContent,
   cleanupOrphanedMediaFile,
   createNotification,
   getDb,
-  isBlockedBetween,
 } from "@/services/database-auth/local-db";
+import { checkRateLimit } from "@/services/database-auth/rate-limit";
 import { sanitizeImageUrl, sanitizeText } from "@/shared/utils/security";
 
 export async function GET() {
@@ -149,11 +150,21 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
+  if (isCrossOriginWrite(request)) {
+    return NextResponse.json({ ok: false }, { status: 403 });
+  }
   const session = await getSessionUser();
   if (!session) {
     return NextResponse.json(
       { ok: false, message: "Sign in to upload or interact with reels." },
       { status: 401 }
+    );
+  }
+  const rl = checkRateLimit(request, "reels_write", 90, 60 * 1000, session.id);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { ok: false, message: "Slow down a moment and try again." },
+      { status: 429 }
     );
   }
   const db = getDb();
@@ -185,6 +196,9 @@ export async function POST(request: Request) {
         .prepare("SELECT owner_id, caption FROM reels WHERE id = ?")
         .get(body.reelId) as { owner_id: string; caption: string } | undefined;
       if (!reel) return NextResponse.json({ ok: false }, { status: 404 });
+      if (!canViewUserContent(db, session.id, reel.owner_id)) {
+        return NextResponse.json({ ok: false }, { status: 403 });
+      }
 
       const existing = db
         .prepare("SELECT 1 FROM reel_likes WHERE reel_id = ? AND user_id = ?")
@@ -221,8 +235,13 @@ export async function POST(request: Request) {
     }
 
     if (body.action === "save" && body.reelId) {
-      const reelExists = db.prepare("SELECT 1 FROM reels WHERE id = ?").get(body.reelId);
-      if (!reelExists) return NextResponse.json({ ok: false }, { status: 404 });
+      const reel = db
+        .prepare("SELECT owner_id FROM reels WHERE id = ?")
+        .get(body.reelId) as { owner_id: string } | undefined;
+      if (!reel) return NextResponse.json({ ok: false }, { status: 404 });
+      if (!canViewUserContent(db, session.id, reel.owner_id)) {
+        return NextResponse.json({ ok: false }, { status: 403 });
+      }
 
       const existing = db
         .prepare("SELECT 1 FROM reel_saves WHERE reel_id = ? AND user_id = ?")
@@ -234,18 +253,22 @@ export async function POST(request: Request) {
           session.id
         );
       } else {
-        db.prepare("INSERT INTO reel_saves (reel_id, user_id) VALUES (?, ?)").run(
-          body.reelId,
-          session.id
-        );
+        db.prepare(
+          "INSERT INTO reel_saves (reel_id, user_id, created_at) VALUES (?, ?, ?)"
+        ).run(body.reelId, session.id, Date.now());
         saved = true;
       }
       return NextResponse.json({ ok: true, saved });
     }
 
     if (body.action === "repost" && body.reelId) {
-      const reelExists = db.prepare("SELECT 1 FROM reels WHERE id = ?").get(body.reelId);
-      if (!reelExists) return NextResponse.json({ ok: false }, { status: 404 });
+      const reel = db
+        .prepare("SELECT owner_id FROM reels WHERE id = ?")
+        .get(body.reelId) as { owner_id: string } | undefined;
+      if (!reel) return NextResponse.json({ ok: false }, { status: 404 });
+      if (!canViewUserContent(db, session.id, reel.owner_id)) {
+        return NextResponse.json({ ok: false }, { status: 403 });
+      }
 
       const existing = db
         .prepare("SELECT 1 FROM reel_reposts WHERE reel_id = ? AND user_id = ?")
@@ -276,7 +299,7 @@ export async function POST(request: Request) {
         .prepare("SELECT owner_id FROM reels WHERE id = ?")
         .get(body.reelId) as { owner_id: string } | undefined;
       if (!reel) return NextResponse.json({ ok: false }, { status: 404 });
-      if (isBlockedBetween(db, session.id, reel.owner_id)) {
+      if (!canViewUserContent(db, session.id, reel.owner_id)) {
         return NextResponse.json({ ok: false }, { status: 403 });
       }
       if (reel.owner_id !== session.id) {
@@ -357,6 +380,10 @@ export async function POST(request: Request) {
     }
 
     if (body.action === "report" && body.reelId) {
+      const reel = db
+        .prepare("SELECT owner_id FROM reels WHERE id = ?")
+        .get(body.reelId) as { owner_id: string } | undefined;
+      if (!reel) return NextResponse.json({ ok: false }, { status: 404 });
       const reason = sanitizeText(body.reason ?? "Inappropriate content", 120);
       db.prepare(
         "INSERT INTO reel_reports (id, reel_id, reporter_id, reason, created_at) VALUES (?, ?, ?, ?, ?)"

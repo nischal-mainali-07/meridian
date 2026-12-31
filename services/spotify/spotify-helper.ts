@@ -37,10 +37,6 @@ export function parseSpotifyUrl(input: string): ParsedSpotifyRef | null {
   }
 }
 
-export function extractSpotifyTrackId(input: string): string | null {
-  return parseSpotifyUrl(input)?.id ?? null;
-}
-
 export function buildSpotifyEmbedUrl(
   spotifyId: string,
   kind: SpotifyEntityKind | string = "track"

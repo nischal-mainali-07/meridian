@@ -35,6 +35,7 @@ interface ProfileHeroProps {
   onQuickChangeAvatar: (e: ChangeEvent<HTMLInputElement>) => void;
   onOpenAddNoteOrStory: () => void;
   onClearNote: () => void;
+  onOpenFollowList?: (tab: "followers" | "following") => void;
 }
 
 export function ProfileHero({
@@ -50,6 +51,7 @@ export function ProfileHero({
   onQuickChangeAvatar,
   onOpenAddNoteOrStory,
   onClearNote,
+  onOpenFollowList,
 }: ProfileHeroProps) {
   const [playlistOpen, setPlaylistOpen] = useState(false);
   const [nowTs, setNowTs] = useState<number | null>(null);
@@ -223,26 +225,34 @@ export function ProfileHero({
         </div>
       </div>
 
-      {/* Metrics Row */}
+      {/* Metrics Row (Clickable Followers & Following Lists like Instagram) */}
       <div className="flex flex-wrap items-center gap-6 text-sm text-neutral-300">
         <span>
           <strong className="font-semibold text-white">
             {profile.postsCount}
           </strong>{" "}
-          posts
+          {profile.postsCount === 1 ? "post" : "posts"}
         </span>
-        <span>
+        <button
+          type="button"
+          onClick={() => onOpenFollowList?.("followers")}
+          className="transition hover:text-white hover:underline"
+        >
           <strong className="font-semibold text-white">
             {profile.followersCount}
           </strong>{" "}
-          followers
-        </span>
-        <span>
+          {String(profile.followersCount) === "1" ? "follower" : "followers"}
+        </button>
+        <button
+          type="button"
+          onClick={() => onOpenFollowList?.("following")}
+          className="transition hover:text-white hover:underline"
+        >
           <strong className="font-semibold text-white">
             {profile.followingCount}
           </strong>{" "}
           following
-        </span>
+        </button>
       </div>
 
       {/* Bio */}

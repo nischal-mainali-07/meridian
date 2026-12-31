@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
-import { getSessionUser } from "@/services/database-auth/auth";
+import { getSessionUser, isCrossOriginWrite } from "@/services/database-auth/auth";
 import {
   canViewUserContent,
   cleanupOrphanedMediaFile,
@@ -8,6 +8,7 @@ import {
   isBlockedBetween,
   runInTransaction,
 } from "@/services/database-auth/local-db";
+import { checkRateLimit } from "@/services/database-auth/rate-limit";
 import {
   MAX_VISION_PHOTOS,
   NOTE_DURATION_MS,
@@ -224,11 +225,21 @@ export async function GET(request: Request) {
 }
 
 export async function PUT(request: Request) {
+  if (isCrossOriginWrite(request)) {
+    return NextResponse.json({ ok: false }, { status: 403 });
+  }
   const session = await getSessionUser();
   if (!session) {
     return NextResponse.json(
       { ok: false, message: "Sign in to save changes to your profile." },
       { status: 401 }
+    );
+  }
+  const rl = checkRateLimit(request, "profile_put", 40, 60 * 1000, session.id);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { ok: false, message: "Saving too fast. Wait a moment." },
+      { status: 429 }
     );
   }
 
@@ -321,14 +332,6 @@ export async function PUT(request: Request) {
         .all(uid) as Array<{ image_url: string }>;
       for (const r of rows) {
         if (r.image_url?.startsWith("/api/media/")) previousMediaUrls.add(r.image_url);
-      }
-    }
-    for (const tbl of ["tracks", "notes"] as const) {
-      const rows = db
-        .prepare(`SELECT audio_url FROM ${tbl} WHERE owner_id = ?`)
-        .all(uid) as Array<{ audio_url: string | null }>;
-      for (const r of rows) {
-        if (r.audio_url?.startsWith("/api/media/")) previousMediaUrls.add(r.audio_url);
       }
     }
 

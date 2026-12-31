@@ -4,15 +4,17 @@ import {
   createSessionToken,
   destroySession,
   getSessionUser,
+  isCrossOriginWrite,
   SESSION_COOKIE,
 } from "@/services/database-auth/auth";
 import {
   cleanupOrphanedMediaFile,
   getDb,
-  hashPassword,
+  hashPasswordAsync,
   runInTransaction,
-  verifyPassword,
+  verifyPasswordAsync,
 } from "@/services/database-auth/local-db";
+import { checkRateLimit } from "@/services/database-auth/rate-limit";
 import { sanitizeText } from "@/shared/utils/security";
 
 const USERNAME_RE = /^[a-z0-9](?:[a-z0-9._-]{1,22}[a-z0-9])?$/;
@@ -99,12 +101,19 @@ export async function GET() {
 }
 
 export async function PUT(request: Request) {
+  if (isCrossOriginWrite(request)) {
+    return NextResponse.json({ ok: false }, { status: 403 });
+  }
   const session = await getSessionUser();
   if (!session) {
     return NextResponse.json(
       { ok: false, message: "Sign in to update account settings." },
       { status: 401 }
     );
+  }
+  const rl = checkRateLimit(request, "settings_put", 30, 60 * 1000, session.id);
+  if (!rl.allowed) {
+    return NextResponse.json({ ok: false }, { status: 429 });
   }
   try {
     const b = (await request.json()) as {
@@ -176,9 +185,19 @@ export async function PUT(request: Request) {
 }
 
 export async function POST(request: Request) {
+  if (isCrossOriginWrite(request)) {
+    return NextResponse.json({ ok: false }, { status: 403 });
+  }
   const session = await getSessionUser();
   if (!session) {
     return NextResponse.json({ ok: false, message: "Sign in required." }, { status: 401 });
+  }
+  const rl = checkRateLimit(request, "settings_post", 12, 5 * 60 * 1000, session.id);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { ok: false, message: `Too many security actions. Please wait ${rl.retryAfterSec}s.` },
+      { status: 429 }
+    );
   }
 
   try {
@@ -285,8 +304,11 @@ export async function POST(request: Request) {
             "UPDATE messages SET sender_name = ? WHERE lower(sender_name) = lower(?)"
           ).run(nextHandle, oldHandle);
           db.prepare(
-            "UPDATE notifications SET actor_handle = ? WHERE lower(actor_handle) = lower(?)"
-          ).run(nextHandle, oldHandle);
+            "UPDATE notifications SET actor_handle = ? WHERE actor_id = ? OR lower(actor_handle) = lower(?)"
+          ).run(nextHandle, uid, oldHandle);
+          db.prepare(
+            "UPDATE channels SET name = ?, subtitle = ? WHERE kind = 'dm' AND lower(subtitle) = lower(?)"
+          ).run(name, nextHandle, oldHandle);
         }
       });
 
@@ -310,14 +332,14 @@ export async function POST(request: Request) {
       const userRow = db
         .prepare("SELECT password_hash FROM users WHERE id = ?")
         .get(uid) as { password_hash: string } | undefined;
-      if (!userRow || !verifyPassword(currentPassword, userRow.password_hash)) {
+      if (!userRow || !(await verifyPasswordAsync(currentPassword, userRow.password_hash))) {
         return NextResponse.json(
           { ok: false, message: "Current password is incorrect." },
           { status: 401 }
         );
       }
 
-      const nextHash = hashPassword(newPassword);
+      const nextHash = await hashPasswordAsync(newPassword);
       runInTransaction(db, () => {
         db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(nextHash, uid);
         db.prepare("DELETE FROM sessions WHERE user_id = ?").run(uid);
@@ -360,6 +382,11 @@ export async function POST(request: Request) {
         db.prepare(
           "DELETE FROM follows WHERE (follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ?)"
         ).run(uid, target.id, target.id, uid);
+        db.prepare(
+          `DELETE FROM notifications
+           WHERE (recipient_id = ? AND (actor_id = ? OR lower(actor_handle) = lower(?)))
+              OR (recipient_id = ? AND (actor_id = ? OR lower(actor_handle) = lower(?)))`
+        ).run(uid, target.id, target.handle, target.id, uid, session.handle);
       });
 
       return NextResponse.json({ ok: true, blockedUser: target });
@@ -379,7 +406,7 @@ export async function POST(request: Request) {
         .prepare("SELECT password_hash, avatar_url FROM users WHERE id = ?")
         .get(uid) as { password_hash: string; avatar_url: string } | undefined;
 
-      if (!userRow || !verifyPassword(pw, userRow.password_hash)) {
+      if (!userRow || !(await verifyPasswordAsync(pw, userRow.password_hash))) {
         return NextResponse.json(
           { ok: false, message: "Incorrect password. Account was not deleted." },
           { status: 401 }
@@ -396,8 +423,6 @@ export async function POST(request: Request) {
         "SELECT image_url AS u FROM feed_posts WHERE author_id = ?",
         "SELECT image_url AS u FROM stories WHERE owner_id = ?",
         "SELECT media_url AS u FROM reels WHERE owner_id = ?",
-        "SELECT audio_url AS u FROM tracks WHERE owner_id = ?",
-        "SELECT audio_url AS u FROM notes WHERE owner_id = ?",
       ]) {
         const rows = db.prepare(q).all(uid) as Array<{ u: string | null }>;
         for (const r of rows) {
@@ -408,6 +433,9 @@ export async function POST(request: Request) {
       await destroySession();
 
       runInTransaction(db, () => {
+        db.prepare(
+          "DELETE FROM notifications WHERE actor_id = ? OR lower(actor_handle) = lower(?)"
+        ).run(uid, session.handle);
         db.prepare("DELETE FROM feed_comments WHERE lower(author_handle) = lower(?)").run(
           session.handle
         );

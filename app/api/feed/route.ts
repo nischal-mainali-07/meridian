@@ -1,12 +1,13 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
-import { getSessionUser } from "@/services/database-auth/auth";
+import { getSessionUser, isCrossOriginWrite } from "@/services/database-auth/auth";
 import {
+  canViewUserContent,
   cleanupOrphanedMediaFile,
   createNotification,
   getDb,
-  isBlockedBetween,
 } from "@/services/database-auth/local-db";
+import { checkRateLimit } from "@/services/database-auth/rate-limit";
 import { sanitizeImageUrl, sanitizeText } from "@/shared/utils/security";
 
 export async function GET() {
@@ -170,12 +171,22 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
+  if (isCrossOriginWrite(request)) {
+    return NextResponse.json({ ok: false }, { status: 403 });
+  }
   const db = getDb();
   const session = await getSessionUser();
   if (!session) {
     return NextResponse.json(
       { ok: false, message: "Sign in to interact with posts." },
       { status: 401 }
+    );
+  }
+  const rl = checkRateLimit(request, "feed_write", 90, 60 * 1000, session.id);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { ok: false, message: "Slow down a moment and try again." },
+      { status: 429 }
     );
   }
 
@@ -204,7 +215,7 @@ export async function POST(request: Request) {
         .prepare("SELECT author_id, caption FROM feed_posts WHERE id = ?")
         .get(body.postId) as { author_id: string; caption: string } | undefined;
       if (!post) return NextResponse.json({ ok: false }, { status: 404 });
-      if (isBlockedBetween(db, session.id, post.author_id)) {
+      if (!canViewUserContent(db, session.id, post.author_id)) {
         return NextResponse.json({ ok: false }, { status: 403 });
       }
 
@@ -243,8 +254,13 @@ export async function POST(request: Request) {
     }
 
     if (body.action === "save" && body.postId) {
-      const postExists = db.prepare("SELECT 1 FROM feed_posts WHERE id = ?").get(body.postId);
-      if (!postExists) return NextResponse.json({ ok: false }, { status: 404 });
+      const post = db
+        .prepare("SELECT author_id FROM feed_posts WHERE id = ?")
+        .get(body.postId) as { author_id: string } | undefined;
+      if (!post) return NextResponse.json({ ok: false }, { status: 404 });
+      if (!canViewUserContent(db, session.id, post.author_id)) {
+        return NextResponse.json({ ok: false }, { status: 403 });
+      }
 
       const existing = db
         .prepare("SELECT 1 FROM post_saves WHERE post_id = ? AND user_id = ?")
@@ -270,7 +286,7 @@ export async function POST(request: Request) {
         .get(body.postId) as { author_id: string } | undefined;
       if (!post) return NextResponse.json({ ok: false }, { status: 404 });
 
-      if (isBlockedBetween(db, session.id, post.author_id)) {
+      if (!canViewUserContent(db, session.id, post.author_id)) {
         return NextResponse.json({ ok: false, message: "Action unavailable." }, { status: 403 });
       }
 
@@ -349,11 +365,25 @@ export async function POST(request: Request) {
 
     if (body.action === "likeComment" && body.commentId) {
       const comment = db
-        .prepare("SELECT id, post_id, author_id, body FROM feed_comments WHERE id = ?")
+        .prepare(
+          `SELECT fc.id, fc.post_id, fc.author_id, fc.body, fp.author_id AS post_author_id
+           FROM feed_comments fc
+           JOIN feed_posts fp ON fp.id = fc.post_id
+           WHERE fc.id = ?`
+        )
         .get(body.commentId) as
-        | { id: string; post_id: string; author_id: string; body: string }
+        | {
+            id: string;
+            post_id: string;
+            author_id: string;
+            body: string;
+            post_author_id: string;
+          }
         | undefined;
       if (!comment) return NextResponse.json({ ok: false }, { status: 404 });
+      if (!canViewUserContent(db, session.id, comment.post_author_id)) {
+        return NextResponse.json({ ok: false }, { status: 403 });
+      }
 
       const existing = db
         .prepare("SELECT 1 FROM feed_comment_likes WHERE comment_id = ? AND user_id = ?")

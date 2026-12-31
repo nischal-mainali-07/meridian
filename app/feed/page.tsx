@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import { AppShell } from "@/shared/components/AppShell";
 import { Modal } from "@/shared/components/Modal";
+import { ShareModal } from "@/shared/components/ShareModal";
 import { uploadClientMedia } from "@/shared/utils/uploadMedia";
 
 interface ReelComment {
@@ -58,16 +59,9 @@ interface ReelItem {
   comments: ReelComment[];
 }
 
-interface ChatChannel {
-  id: string;
-  name: string;
-  kind: string;
-}
-
 export default function ReelsPage() {
   const [reels, setReels] = useState<ReelItem[]>([]);
   const [activeReelId, setActiveReelId] = useState<string | null>(null);
-  const [channels, setChannels] = useState<ChatChannel[]>([]);
   const [muted, setMuted] = useState(true);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [commentReelId, setCommentReelId] = useState<string | null>(null);
@@ -117,13 +111,6 @@ export default function ReelsPage() {
 
   useEffect(() => {
     loadReels();
-    fetch("/api/messages")
-      .then((r) => r.json())
-      .then((d: { ok: boolean; channels?: ChatChannel[] }) => {
-        if (d.ok) setChannels(d.channels ?? []);
-      })
-      .catch(() => {});
-
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
@@ -193,20 +180,6 @@ export default function ReelsPage() {
     navigator.clipboard?.writeText(url).catch(() => {});
     setMenuReelId(null);
     showToast("Reel link copied!");
-  };
-
-  const shareToChannel = async (channelId: string, channelName: string) => {
-    if (!shareReel) return;
-    await fetch("/api/messages", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        channelId,
-        text: `Shared a reel by ${shareReel.handle}: "${shareReel.caption || "Watch reel"}" — ${getReelUrl(shareReel.id)}`,
-      }),
-    });
-    setShareReel(null);
-    showToast(`Shared to ${channelName}`);
   };
 
   const submitReport = async () => {
@@ -346,7 +319,13 @@ export default function ReelsPage() {
           };
         })
       );
-      if (action === "save") showToast(d.saved ? "Saved to your reels" : "Removed from saved");
+      if (action === "save") {
+        showToast(
+          d.saved
+            ? "Saved · View anytime in Profile → Saved"
+            : "Removed from Saved"
+        );
+      }
     }
   };
 
@@ -812,41 +791,21 @@ export default function ReelsPage() {
         )}
       </Modal>
 
-      {/* Share To Modal */}
-      <Modal
+      {/* Share Reel Modal (Followed People, Live Search & Communities) */}
+      <ShareModal
         open={Boolean(shareReel)}
         title="Share reel to..."
+        shareText={
+          shareReel
+            ? `Shared a reel by ${shareReel.handle}${
+                shareReel.caption ? `: "${shareReel.caption.slice(0, 60)}"` : ""
+              } — ${getReelUrl(shareReel.id)}`
+            : ""
+        }
+        shareUrl={shareReel ? getReelUrl(shareReel.id) : ""}
         onClose={() => setShareReel(null)}
-      >
-        {shareReel && (
-          <div className="space-y-3">
-            {channels.map((ch) => (
-              <button
-                key={ch.id}
-                type="button"
-                onClick={() => shareToChannel(ch.id, ch.name)}
-                className="flex w-full items-center justify-between rounded-xl border border-white/10 bg-white/5 px-4 py-3 text-sm text-white hover:border-[var(--accent)]"
-              >
-                <span>{ch.name}</span>
-                <span className="font-mono text-[10px] uppercase tracking-wider text-[var(--accent)]">
-                  Send
-                </span>
-              </button>
-            ))}
-            <button
-              type="button"
-              onClick={() => {
-                copyReelLink(shareReel);
-                setShareReel(null);
-              }}
-              className="mt-2 flex w-full items-center justify-center gap-2 rounded-full border border-white/20 py-2.5 text-xs font-semibold text-white hover:bg-white/10"
-            >
-              <Link2 className="h-4 w-4" />
-              Copy link instead
-            </button>
-          </div>
-        )}
-      </Modal>
+        onNotice={showToast}
+      />
 
       {/* Report Reel Modal */}
       <Modal

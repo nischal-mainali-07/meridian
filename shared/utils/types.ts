@@ -10,7 +10,6 @@ export interface Track {
   artist: string;
   spotifyId?: string;
   embedKind?: TrackEmbedKind;
-  previewUrl?: string;
 }
 
 export interface ProfileInfo {

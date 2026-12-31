@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
-import { getSessionUser } from "@/services/database-auth/auth";
+import { getSessionUser, isCrossOriginWrite } from "@/services/database-auth/auth";
 import { getDb } from "@/services/database-auth/local-db";
 import { sanitizeText } from "@/shared/utils/security";
 
@@ -23,6 +23,9 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
+  if (isCrossOriginWrite(request)) {
+    return NextResponse.json({ ok: false }, { status: 403 });
+  }
   const session = await getSessionUser();
   if (!session) {
     return NextResponse.json({ ok: false, message: "Sign in required." }, { status: 401 });
@@ -48,6 +51,9 @@ export async function POST(request: Request) {
 }
 
 export async function DELETE(request: Request) {
+  if (isCrossOriginWrite(request)) {
+    return NextResponse.json({ ok: false }, { status: 403 });
+  }
   const session = await getSessionUser();
   if (!session) {
     return NextResponse.json({ ok: false, message: "Sign in required." }, { status: 401 });

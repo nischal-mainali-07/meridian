@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { NextResponse } from "next/server";
-import { getSessionUser } from "@/services/database-auth/auth";
+import { getSessionUser, isCrossOriginWrite } from "@/services/database-auth/auth";
 import { UPLOAD_DIR } from "@/services/database-auth/local-db";
 import { checkRateLimit } from "@/services/database-auth/rate-limit";
 
@@ -287,6 +287,9 @@ async function streamVerifiedUploadToDisk(
 }
 
 export async function POST(request: Request) {
+  if (isCrossOriginWrite(request)) {
+    return NextResponse.json({ ok: false, message: "Forbidden origin." }, { status: 403 });
+  }
   const session = await getSessionUser();
   if (!session) {
     return NextResponse.json(

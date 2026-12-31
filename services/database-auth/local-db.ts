@@ -46,13 +46,35 @@ export function hashPassword(password: string): string {
   return `${salt}:${hash}`;
 }
 
-export function verifyPassword(password: string, stored: string): boolean {
+export async function hashPasswordAsync(password: string): Promise<string> {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = await new Promise<Buffer>((resolve, reject) => {
+    crypto.scrypt(password, salt, 64, (err, key) => {
+      if (err) reject(err);
+      else resolve(key);
+    });
+  });
+  return `${salt}:${derived.toString("hex")}`;
+}
+
+export async function verifyPasswordAsync(
+  password: string,
+  stored: string
+): Promise<boolean> {
   const [salt, keyHex] = stored.split(":");
   if (!salt || !keyHex) return false;
-  const derived = crypto.scryptSync(password, salt, 64);
   const storedBuf = Buffer.from(keyHex, "hex");
-  if (derived.length !== storedBuf.length) return false;
-  return crypto.timingSafeEqual(derived, storedBuf);
+  if (storedBuf.length !== 64) return false;
+  const derived = await new Promise<Buffer>((resolve, reject) => {
+    crypto.scrypt(password, salt, 64, (err, key) => {
+      if (err) reject(err);
+      else resolve(key);
+    });
+  });
+  return (
+    derived.length === storedBuf.length &&
+    crypto.timingSafeEqual(derived, storedBuf)
+  );
 }
 
 /** Runs `fn` atomically inside a SQLite transaction, rolling back on error. */
@@ -128,14 +150,10 @@ export function cleanupOrphanedMediaFile(db: DatabaseSync, mediaUrl?: string | n
         (SELECT COUNT(*) FROM vision_photos WHERE image_url = ?) +
         (SELECT COUNT(*) FROM feed_posts WHERE image_url = ?) +
         (SELECT COUNT(*) FROM stories WHERE image_url = ?) +
-        (SELECT COUNT(*) FROM reels WHERE media_url = ?) +
-        (SELECT COUNT(*) FROM tracks WHERE audio_url = ?) +
-        (SELECT COUNT(*) FROM notes WHERE audio_url = ?)
+        (SELECT COUNT(*) FROM reels WHERE media_url = ?)
       ) AS total`
     )
     .get(
-      canonicalUrl,
-      canonicalUrl,
       canonicalUrl,
       canonicalUrl,
       canonicalUrl,
@@ -180,22 +198,34 @@ export function createNotification(
     const existing = db
       .prepare(
         `SELECT id FROM notifications
-         WHERE recipient_id = ? AND actor_handle = ? AND type = ? AND text = ?
+         WHERE recipient_id = ?
+           AND (actor_id = ? OR lower(actor_handle) = lower(?))
+           AND type = ?
+           AND text = ?
          LIMIT 1`
       )
-      .get(recipientId, actorHandle, type, text) as { id: string } | undefined;
+      .get(recipientId, actorId, actorHandle, type, text) as { id: string } | undefined;
     if (existing) {
       db.prepare(
-        "UPDATE notifications SET created_at = ?, is_read = 0, link = ? WHERE id = ?"
-      ).run(Date.now(), link, existing.id);
+        "UPDATE notifications SET actor_id = ?, actor_handle = ?, created_at = ?, is_read = 0, link = ? WHERE id = ?"
+      ).run(actorId, actorHandle, Date.now(), link, existing.id);
       return;
     }
   }
 
   db.prepare(
-    `INSERT INTO notifications (id, recipient_id, actor_handle, type, text, link, is_read, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, 0, ?)`
-  ).run(`ntf-${crypto.randomUUID()}`, recipientId, actorHandle, type, text, link, Date.now());
+    `INSERT INTO notifications (id, recipient_id, actor_id, actor_handle, type, text, link, is_read, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`
+  ).run(
+    `ntf-${crypto.randomUUID()}`,
+    recipientId,
+    actorId,
+    actorHandle,
+    type,
+    text,
+    link,
+    Date.now()
+  );
 }
 
 export function getDb(): DatabaseSync {
@@ -204,7 +234,11 @@ export function getDb(): DatabaseSync {
   fs.mkdirSync(UPLOAD_DIR, { recursive: true });
   const db = new DatabaseSync(DB_PATH);
   db.exec("PRAGMA journal_mode = WAL;");
+  db.exec("PRAGMA synchronous = NORMAL;");
+  db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA foreign_keys = ON;");
+  db.exec("PRAGMA cache_size = -32000;");
+  db.exec("PRAGMA temp_store = MEMORY;");
 
   // Remove orphaned legacy OTP table if present
   db.exec("DROP TABLE IF EXISTS otp_codes;");
@@ -454,6 +488,7 @@ export function getDb(): DatabaseSync {
     CREATE TABLE IF NOT EXISTS reel_saves (
       reel_id TEXT NOT NULL,
       user_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (reel_id, user_id),
       FOREIGN KEY (reel_id) REFERENCES reels(id) ON DELETE CASCADE,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -523,6 +558,8 @@ export function getDb(): DatabaseSync {
   };
 
   ensureCol("users", "email_verified", "INTEGER NOT NULL DEFAULT 1");
+  ensureCol("notifications", "actor_id", "TEXT NOT NULL DEFAULT ''");
+  ensureCol("reel_saves", "created_at", "INTEGER NOT NULL DEFAULT 0");
   ensureCol("stories", "media_kind", "TEXT NOT NULL DEFAULT 'image'");
   ensureCol("highlights", "media_kind", "TEXT NOT NULL DEFAULT 'image'");
   ensureCol("tracks", "embed_kind", "TEXT NOT NULL DEFAULT 'track'");
@@ -577,14 +614,72 @@ export function getDb(): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_auth_verif_user ON auth_verifications(user_id, purpose);
     CREATE INDEX IF NOT EXISTS idx_blocked_blocker ON blocked_users(blocker_id);
     CREATE INDEX IF NOT EXISTS idx_blocked_target ON blocked_users(blocked_id);
+    CREATE INDEX IF NOT EXISTS idx_users_lower_email ON users(lower(email));
+    CREATE INDEX IF NOT EXISTS idx_users_lower_handle ON users(lower(handle));
+    CREATE INDEX IF NOT EXISTS idx_feed_comments_parent ON feed_comments(parent_id);
+    CREATE INDEX IF NOT EXISTS idx_post_saves_user ON post_saves(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_reel_saves_user ON reel_saves(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_channels_peers ON channels(peer_a_id, peer_b_id);
   `);
 
   if (process.env.SEED_DEMO_DATA !== "false") {
     seedInitialDemoDataOnce(db);
   }
 
+  reconcileFollowsAndNotifications(db);
+
   dbInstance = db;
   return db;
+}
+
+function reconcileFollowsAndNotifications(db: DatabaseSync) {
+  // Backfill actor_id on older notifications where possible
+  db.exec(`
+    UPDATE notifications
+    SET actor_id = COALESCE(
+      (SELECT u.id FROM users u WHERE lower(u.handle) = lower(notifications.actor_handle) LIMIT 1),
+      ''
+    )
+    WHERE actor_id = '';
+  `);
+
+  // Remove ghost notifications from deleted accounts
+  db.exec(`
+    DELETE FROM notifications
+    WHERE (actor_id != '' AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = notifications.actor_id))
+       OR (actor_id = '' AND NOT EXISTS (SELECT 1 FROM users u WHERE lower(u.handle) = lower(notifications.actor_handle)));
+  `);
+
+  // Remove stale "started following you" notifications when that user no longer follows the recipient
+  db.exec(`
+    DELETE FROM notifications
+    WHERE type = 'follows'
+      AND NOT EXISTS (
+        SELECT 1 FROM follows f
+        JOIN users u ON u.id = f.follower_id
+        WHERE f.following_id = notifications.recipient_id
+          AND (u.id = notifications.actor_id OR lower(u.handle) = lower(notifications.actor_handle))
+      );
+  `);
+
+  // Collapse any historical duplicate follow/like notifications to the most recent row
+  db.exec(`
+    DELETE FROM notifications
+    WHERE type IN ('follows', 'likes')
+      AND rowid NOT IN (
+        SELECT MAX(rowid)
+        FROM notifications
+        WHERE type IN ('follows', 'likes')
+        GROUP BY recipient_id, lower(actor_handle), type, text
+      );
+  `);
+
+  // Sync cached followers_count & following_count columns on users with real follows rows
+  db.exec(`
+    UPDATE users
+    SET followers_count = CAST((SELECT COUNT(*) FROM follows f WHERE f.following_id = users.id) AS TEXT),
+        following_count = (SELECT COUNT(*) FROM follows f WHERE f.follower_id = users.id);
+  `);
 }
 
 function getMetaFlag(db: DatabaseSync, key: string): boolean {

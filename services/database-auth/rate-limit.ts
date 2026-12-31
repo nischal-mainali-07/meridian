@@ -2,6 +2,7 @@ interface BucketEntry {
   timestamps: number[];
 }
 
+const MAX_BUCKETS = 10_000;
 const buckets = new Map<string, BucketEntry>();
 let lastSweep = Date.now();
 
@@ -22,12 +23,21 @@ export function checkRateLimit(
 ): { allowed: boolean; retryAfterSec: number } {
   const now = Date.now();
 
-  if (now - lastSweep > 60_000) {
+  if (now - lastSweep > 60_000 || buckets.size > MAX_BUCKETS) {
     lastSweep = now;
     for (const [k, v] of buckets.entries()) {
-      if (v.timestamps.length === 0 || now - v.timestamps[v.timestamps.length - 1] > 600_000) {
+      if (
+        v.timestamps.length === 0 ||
+        now - v.timestamps[v.timestamps.length - 1] > 600_000
+      ) {
         buckets.delete(k);
       }
+    }
+    // Hard cap against spoofed IP header floods
+    while (buckets.size > MAX_BUCKETS) {
+      const oldestKey = buckets.keys().next().value;
+      if (!oldestKey) break;
+      buckets.delete(oldestKey);
     }
   }
 

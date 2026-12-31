@@ -1,10 +1,17 @@
 import { NextResponse } from "next/server";
-import { attachSessionCookie, createSessionToken } from "@/services/database-auth/auth";
-import { getDb, verifyPassword } from "@/services/database-auth/local-db";
+import {
+  attachSessionCookie,
+  createSessionToken,
+  isCrossOriginWrite,
+} from "@/services/database-auth/auth";
+import { getDb, verifyPasswordAsync } from "@/services/database-auth/local-db";
 import { checkRateLimit } from "@/services/database-auth/rate-limit";
 import { issueVerificationChallenge } from "@/services/database-auth/verification";
 
 export async function POST(request: Request) {
+  if (isCrossOriginWrite(request)) {
+    return NextResponse.json({ ok: false, message: "Forbidden origin." }, { status: 403 });
+  }
   const rl = checkRateLimit(request, "login", 10, 60 * 1000);
   if (!rl.allowed) {
     return NextResponse.json(
@@ -49,7 +56,7 @@ export async function POST(request: Request) {
         }
       | undefined;
 
-    if (!user || !verifyPassword(password, user.password_hash)) {
+    if (!user || !(await verifyPasswordAsync(password, user.password_hash))) {
       return NextResponse.json(
         { ok: false, message: "Incorrect email/username or password." },
         { status: 401 }

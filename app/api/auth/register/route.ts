@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
-import { getDb, hashPassword, runInTransaction } from "@/services/database-auth/local-db";
+import { isCrossOriginWrite } from "@/services/database-auth/auth";
+import { getDb, hashPasswordAsync, runInTransaction } from "@/services/database-auth/local-db";
 import { checkRateLimit } from "@/services/database-auth/rate-limit";
 import { issueVerificationChallenge } from "@/services/database-auth/verification";
 import { generateAvatarDataUrl, sanitizeText } from "@/shared/utils/security";
@@ -9,6 +10,9 @@ const USERNAME_RE = /^[a-z0-9](?:[a-z0-9._-]{1,22}[a-z0-9])?$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 export async function POST(request: Request) {
+  if (isCrossOriginWrite(request)) {
+    return NextResponse.json({ ok: false, message: "Forbidden origin." }, { status: 403 });
+  }
   const rl = checkRateLimit(request, "register", 6, 10 * 60 * 1000);
   if (!rl.allowed) {
     return NextResponse.json(
@@ -94,7 +98,7 @@ export async function POST(request: Request) {
     const userId = `user-${crypto.randomUUID()}`;
     const now = Date.now();
     const defaultAvatar = generateAvatarDataUrl(name, "#eb6a52");
-    const passwordHash = hashPassword(password);
+    const passwordHash = await hashPasswordAsync(password);
 
     runInTransaction(db, () => {
       db.prepare(

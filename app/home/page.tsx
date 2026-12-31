@@ -8,7 +8,6 @@ import {
   ChevronRight,
   Heart,
   ImagePlus,
-  Link2,
   MessageCircle,
   Play,
   Plus,
@@ -22,6 +21,7 @@ import {
 } from "lucide-react";
 import { AppShell } from "@/shared/components/AppShell";
 import { Modal } from "@/shared/components/Modal";
+import { ShareModal } from "@/shared/components/ShareModal";
 import { formatTimeLeft } from "@/shared/utils/security";
 import { uploadClientMedia } from "@/shared/utils/uploadMedia";
 
@@ -64,6 +64,7 @@ interface SuggestedUser {
   avatarUrl: string;
   followers: number;
   isFollowing: boolean;
+  followsMe?: boolean;
 }
 
 interface StoryGroup {
@@ -88,12 +89,6 @@ interface MeUser {
   avatarUrl: string;
 }
 
-interface ChatChannel {
-  id: string;
-  name: string;
-  kind: string;
-}
-
 function formatAge(createdAt: number | undefined, nowTs: number | null): string {
   if (!createdAt || !nowTs) return "";
   const diffSec = Math.max(1, Math.floor((nowTs - createdAt) / 1000));
@@ -111,7 +106,6 @@ export default function HomeFeedPage() {
   const [posts, setPosts] = useState<FeedPost[]>([]);
   const [suggested, setSuggested] = useState<SuggestedUser[]>([]);
   const [storyGroups, setStoryGroups] = useState<StoryGroup[]>([]);
-  const [channels, setChannels] = useState<ChatChannel[]>([]);
   const [me, setMe] = useState<MeUser | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [sharePost, setSharePost] = useState<FeedPost | null>(null);
@@ -186,18 +180,34 @@ export default function HomeFeedPage() {
       .then((d: { user?: MeUser | null }) => setMe(d.user ?? null))
       .catch(() => {});
 
-    fetch("/api/messages")
-      .then((r) => r.json())
-      .then((d: { ok: boolean; channels?: ChatChannel[] }) => {
-        if (d.ok) setChannels(d.channels ?? []);
-      })
-      .catch(() => {});
-
     const onPostCreated = () => loadFeed();
+    const onFollowChanged = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{ targetUserId?: string; following?: boolean; followers?: number }>
+      ).detail;
+      if (!detail?.targetUserId) return;
+      setSuggested((prev) =>
+        prev.map((u) =>
+          u.id === detail.targetUserId
+            ? {
+                ...u,
+                ...(typeof detail.following === "boolean"
+                  ? { isFollowing: detail.following }
+                  : {}),
+                ...(typeof detail.followers === "number"
+                  ? { followers: detail.followers }
+                  : {}),
+              }
+            : u
+        )
+      );
+    };
     window.addEventListener("meridian:post-created", onPostCreated);
+    window.addEventListener("meridian:follow-changed", onFollowChanged);
     return () => {
       window.clearInterval(tick);
       window.removeEventListener("meridian:post-created", onPostCreated);
+      window.removeEventListener("meridian:follow-changed", onFollowChanged);
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
   }, [loadFeed, loadStories]);
@@ -378,7 +388,11 @@ export default function HomeFeedPage() {
           p.id === postId ? { ...p, saved: Boolean(data.saved) } : p
         )
       );
-      showToast(data.saved ? "Post saved" : "Removed from saved");
+      showToast(
+        data.saved
+          ? "Saved · View anytime in Profile → Saved"
+          : "Removed from Saved"
+      );
     }
   };
 
@@ -504,20 +518,6 @@ export default function HomeFeedPage() {
     return `${window.location.origin}/home#post-${encodeURIComponent(postId)}`;
   };
 
-  const sharePostToChannel = async (channelId: string, channelName: string) => {
-    if (!sharePost) return;
-    await fetch("/api/messages", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        channelId,
-        text: `Shared a post by ${sharePost.handle}: "${sharePost.caption.slice(0, 60)}" — ${getPostUrl(sharePost.id)}`,
-      }),
-    });
-    setSharePost(null);
-    showToast(`Shared to ${channelName}`);
-  };
-
   const handleToggleFollow = async (targetUserId: string) => {
     const res = await fetch("/api/follows", {
       method: "POST",
@@ -526,8 +526,11 @@ export default function HomeFeedPage() {
     });
     const data = (await res.json()) as {
       ok: boolean;
+      targetUserId?: string;
       following?: boolean;
       followers?: number;
+      myFollowers?: number;
+      myFollowing?: number;
     };
     if (data.ok) {
       setSuggested((prev) =>
@@ -541,6 +544,7 @@ export default function HomeFeedPage() {
             : u
         )
       );
+      window.dispatchEvent(new CustomEvent("meridian:follow-changed", { detail: data }));
     }
   };
 
@@ -863,7 +867,11 @@ export default function HomeFeedPage() {
                         : "text-[var(--accent)] hover:bg-[var(--accent)]/15"
                     }`}
                   >
-                    {u.isFollowing ? "Following" : "Follow"}
+                    {u.isFollowing
+                      ? "Following"
+                      : u.followsMe
+                      ? "Follow back"
+                      : "Follow"}
                   </button>
                 </div>
               ))}
@@ -1291,42 +1299,21 @@ export default function HomeFeedPage() {
         </div>
       )}
 
-      {/* SHARE POST MODAL */}
-      <Modal
+      {/* SHARE POST MODAL (FOLLOWED PEOPLE, LIVE SEARCH & COMMUNITIES) */}
+      <ShareModal
         open={Boolean(sharePost)}
         title="Share post to..."
+        shareText={
+          sharePost
+            ? `Shared a post by ${sharePost.handle}${
+                sharePost.caption ? `: "${sharePost.caption.slice(0, 60)}"` : ""
+              } — ${getPostUrl(sharePost.id)}`
+            : ""
+        }
+        shareUrl={sharePost ? getPostUrl(sharePost.id) : ""}
         onClose={() => setSharePost(null)}
-      >
-        {sharePost && (
-          <div className="space-y-3">
-            {channels.map((ch) => (
-              <button
-                key={ch.id}
-                type="button"
-                onClick={() => sharePostToChannel(ch.id, ch.name)}
-                className="flex w-full items-center justify-between rounded-xl border border-white/10 bg-white/5 px-4 py-3 text-sm text-white hover:border-[var(--accent)]"
-              >
-                <span>{ch.name}</span>
-                <span className="font-mono text-[10px] uppercase tracking-wider text-[var(--accent)]">
-                  Send
-                </span>
-              </button>
-            ))}
-            <button
-              type="button"
-              onClick={() => {
-                navigator.clipboard?.writeText(getPostUrl(sharePost.id)).catch(() => {});
-                setSharePost(null);
-                showToast("Post link copied!");
-              }}
-              className="mt-2 flex w-full items-center justify-center gap-2 rounded-full border border-white/20 py-2.5 text-xs font-semibold text-white hover:bg-white/10"
-            >
-              <Link2 className="h-4 w-4" />
-              Copy link instead
-            </button>
-          </div>
-        )}
-      </Modal>
+        onNotice={showToast}
+      />
 
       {/* FULL-SCREEN INTERACTIVE STORY VIEWER (PHOTOS & VIDEOS!) */}
       {activeGroup && activeStory && (

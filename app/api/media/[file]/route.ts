@@ -100,6 +100,7 @@ export async function GET(
       }
       const chunkLength = end - start + 1;
       const nodeStream = fs.createReadStream(fullPath, { start, end });
+      request.signal.addEventListener("abort", () => nodeStream.destroy(), { once: true });
       const webStream = Readable.toWeb(nodeStream) as unknown as ReadableStream;
       return new NextResponse(webStream, {
         status: 206,
@@ -108,7 +109,7 @@ export async function GET(
           "Accept-Ranges": "bytes",
           "Content-Length": String(chunkLength),
           "Content-Type": contentType,
-          "Cache-Control": "private, no-store",
+          "Cache-Control": "private, max-age=3600",
           "X-Content-Type-Options": "nosniff",
         },
       });
@@ -116,13 +117,14 @@ export async function GET(
   }
 
   const nodeStream = fs.createReadStream(fullPath);
+  request.signal.addEventListener("abort", () => nodeStream.destroy(), { once: true });
   const webStream = Readable.toWeb(nodeStream) as unknown as ReadableStream;
   return new NextResponse(webStream, {
     headers: {
       "Content-Type": contentType,
       "Content-Length": String(fileSize),
       "Accept-Ranges": "bytes",
-      "Cache-Control": "private, no-store",
+      "Cache-Control": "private, max-age=3600",
       "X-Content-Type-Options": "nosniff",
     },
   });

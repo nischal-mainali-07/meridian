@@ -18,16 +18,25 @@ export function sanitizeImageUrl(value: string, fallback = ""): string {
   }
   if (trimmed.startsWith("data:image/")) {
     if (trimmed.length > MAX_DATA_URL_LENGTH) return fallback;
-    const allowed = [
-      "data:image/jpeg",
-      "data:image/png",
-      "data:image/webp",
-      "data:image/gif",
-      "data:image/svg+xml;utf8,",
-    ];
-    return allowed.some((prefix) => trimmed.startsWith(prefix))
-      ? trimmed
-      : fallback;
+    if (/^data:image\/(jpeg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) {
+      return trimmed;
+    }
+    if (trimmed.startsWith("data:image/svg+xml;utf8,")) {
+      try {
+        const decoded = decodeURIComponent(
+          trimmed.slice("data:image/svg+xml;utf8,".length)
+        );
+        const hasUnsafeSvg =
+          /<\s*(script|foreignObject|iframe|embed|object|use|a)\b/i.test(decoded) ||
+          /\bon[a-z]+\s*=/i.test(decoded) ||
+          /\b(href|xlink:href)\s*=/i.test(decoded) ||
+          /javascript:/i.test(decoded);
+        return !hasUnsafeSvg && decoded.startsWith("<svg ") ? trimmed : fallback;
+      } catch {
+        return fallback;
+      }
+    }
+    return fallback;
   }
   try {
     const url = new URL(trimmed);

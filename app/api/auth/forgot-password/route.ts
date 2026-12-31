@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
-import { attachSessionCookie, createSessionToken } from "@/services/database-auth/auth";
-import { getDb, hashPassword, runInTransaction } from "@/services/database-auth/local-db";
+import {
+  attachSessionCookie,
+  createSessionToken,
+  isCrossOriginWrite,
+} from "@/services/database-auth/auth";
+import { getDb, hashPasswordAsync, runInTransaction } from "@/services/database-auth/local-db";
 import { checkRateLimit } from "@/services/database-auth/rate-limit";
 import {
   issueVerificationChallenge,
@@ -8,6 +12,9 @@ import {
 } from "@/services/database-auth/verification";
 
 export async function POST(request: Request) {
+  if (isCrossOriginWrite(request)) {
+    return NextResponse.json({ ok: false, message: "Forbidden origin." }, { status: 403 });
+  }
   const rl = checkRateLimit(request, "forgot_password", 8, 5 * 60 * 1000);
   if (!rl.allowed) {
     return NextResponse.json(
@@ -101,7 +108,7 @@ export async function POST(request: Request) {
         );
       }
 
-      const passwordHash = hashPassword(newPassword);
+      const passwordHash = await hashPasswordAsync(newPassword);
       runInTransaction(db, () => {
         db.prepare(
           "UPDATE users SET password_hash = ?, email_verified = 1 WHERE id = ?"

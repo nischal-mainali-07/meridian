@@ -4,6 +4,7 @@ import { useEffect, useState, type ChangeEvent, type DragEvent } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
+  Bookmark,
   Clapperboard,
   Heart,
   Home,
@@ -34,6 +35,9 @@ interface AppShellProps {
 
 interface NotifItem {
   id: string;
+  actorId?: string;
+  avatarUrl?: string;
+  isFollowingActor?: boolean;
   group: string;
   type: string;
   user: string;
@@ -120,6 +124,57 @@ export function AppShell({
 
     loadNotifications();
   }, [pathname, router]);
+
+  useEffect(() => {
+    const onFollowChanged = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{ targetUserId?: string; following?: boolean; removedFollower?: boolean }>
+      ).detail;
+      if (!detail?.targetUserId) return;
+      if (detail.removedFollower) {
+        setNotifs((prev) =>
+          prev.filter((n) => !(n.type === "follows" && n.actorId === detail.targetUserId))
+        );
+        return;
+      }
+      if (typeof detail.following === "boolean") {
+        setNotifs((prev) =>
+          prev.map((n) =>
+            n.actorId === detail.targetUserId
+              ? { ...n, isFollowingActor: detail.following }
+              : n
+          )
+        );
+      }
+    };
+    window.addEventListener("meridian:follow-changed", onFollowChanged);
+    return () => window.removeEventListener("meridian:follow-changed", onFollowChanged);
+  }, []);
+
+  const handleToggleFollowBack = async (actorId: string) => {
+    const res = await fetch("/api/follows", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ targetUserId: actorId }),
+    });
+    const data = (await res.json()) as {
+      ok: boolean;
+      targetUserId?: string;
+      following?: boolean;
+      followers?: number;
+      targetFollowing?: number;
+      myFollowers?: number;
+      myFollowing?: number;
+    };
+    if (data.ok) {
+      setNotifs((prev) =>
+        prev.map((n) =>
+          n.actorId === actorId ? { ...n, isFollowingActor: Boolean(data.following) } : n
+        )
+      );
+      window.dispatchEvent(new CustomEvent("meridian:follow-changed", { detail: data }));
+    }
+  };
 
   const filteredNotifs =
     notifFilter === "all"
@@ -351,6 +406,14 @@ export function AppShell({
           {moreOpen && (
             <div className="glass-panel absolute bottom-14 left-0 w-52 rounded-2xl p-2 shadow-2xl">
               <Link
+                href="/profile?tab=saved"
+                onClick={() => setMoreOpen(false)}
+                className="flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-neutral-200 hover:bg-white/10"
+              >
+                <Bookmark className="h-4 w-4 text-[var(--accent)]" />
+                Saved
+              </Link>
+              <Link
                 href="/settings"
                 onClick={() => setMoreOpen(false)}
                 className="flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm text-neutral-200 hover:bg-white/10"
@@ -430,20 +493,50 @@ export function AppShell({
                     </p>
                     <div className="space-y-2.5">
                       {items.map((n) => (
-                        <Link
+                        <div
                           key={n.id}
-                          href={n.link || "/home"}
-                          onClick={() => setNotifOpen(false)}
-                          className="flex items-start justify-between gap-2 rounded-xl border border-white/8 bg-white/5 p-3 text-xs transition hover:border-[var(--accent)]/40"
+                          className="flex items-center justify-between gap-2.5 rounded-xl border border-white/8 bg-white/5 p-3 text-xs transition hover:border-[var(--accent)]/40"
                         >
-                          <p className="text-neutral-200">
-                            <strong className="mr-1 text-white">{n.user}</strong>
-                            {n.text}
-                          </p>
-                          <span className="shrink-0 font-mono text-[10px] text-neutral-400">
-                            {n.time}
-                          </span>
-                        </Link>
+                          <Link
+                            href={n.link || "/home"}
+                            onClick={() => setNotifOpen(false)}
+                            className="flex min-w-0 flex-1 items-center gap-2.5"
+                          >
+                            {n.avatarUrl ? (
+                              <img
+                                src={n.avatarUrl}
+                                alt={n.user}
+                                className="h-8 w-8 shrink-0 rounded-full border border-white/15 object-cover"
+                              />
+                            ) : null}
+                            <p className="min-w-0 leading-snug text-neutral-200">
+                              <strong className="mr-1 text-white">{n.user}</strong>
+                              {n.text}{" "}
+                              <span className="ml-1 font-mono text-[10px] text-neutral-400">
+                                {n.time}
+                              </span>
+                            </p>
+                          </Link>
+
+                          {n.type === "follows" && n.actorId ? (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleFollowBack(n.actorId!)}
+                              className={`shrink-0 rounded-full px-3 py-1.5 text-[11px] font-semibold transition ${
+                                n.isFollowingActor
+                                  ? "border border-white/20 bg-white/10 text-white hover:border-white/40"
+                                  : "text-[#0b0c10] hover:brightness-110"
+                              }`}
+                              style={
+                                n.isFollowingActor
+                                  ? undefined
+                                  : { backgroundColor: "var(--accent)" }
+                              }
+                            >
+                              {n.isFollowingActor ? "Following" : "Follow back"}
+                            </button>
+                          ) : null}
+                        </div>
                       ))}
                     </div>
                   </div>

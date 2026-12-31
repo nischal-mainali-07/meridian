@@ -1,10 +1,12 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
-import { getSessionUser } from "@/services/database-auth/auth";
+import { getSessionUser, isCrossOriginWrite } from "@/services/database-auth/auth";
 import { cleanupOrphanedMediaFile, getDb } from "@/services/database-auth/local-db";
+import { checkRateLimit } from "@/services/database-auth/rate-limit";
 import { sanitizeImageUrl, sanitizeText } from "@/shared/utils/security";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+let lastStoryPurgeAt = 0;
 
 function sanitizeStoryMediaUrl(value: string): string {
   const trimmed = value.trim();
@@ -15,6 +17,8 @@ function sanitizeStoryMediaUrl(value: string): string {
 }
 
 function purgeExpiredStories(db: ReturnType<typeof getDb>, now: number) {
+  if (now - lastStoryPurgeAt < 60_000) return;
+  lastStoryPurgeAt = now;
   const expired = db
     .prepare("SELECT id, image_url FROM stories WHERE expires_at <= ?")
     .all(now) as Array<{ id: string; image_url: string }>;
@@ -115,11 +119,21 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
+  if (isCrossOriginWrite(request)) {
+    return NextResponse.json({ ok: false }, { status: 403 });
+  }
   const session = await getSessionUser();
   if (!session) {
     return NextResponse.json(
       { ok: false, message: "Sign in to post a 24h story." },
       { status: 401 }
+    );
+  }
+  const rl = checkRateLimit(request, "stories_write", 30, 5 * 60 * 1000, session.id);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { ok: false, message: "Too many story uploads. Wait a moment." },
+      { status: 429 }
     );
   }
   try {
@@ -158,6 +172,9 @@ export async function POST(request: Request) {
 }
 
 export async function DELETE(request: Request) {
+  if (isCrossOriginWrite(request)) {
+    return NextResponse.json({ ok: false }, { status: 403 });
+  }
   const session = await getSessionUser();
   if (!session) {
     return NextResponse.json({ ok: false, message: "Sign in required." }, { status: 401 });

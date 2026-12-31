@@ -5,6 +5,7 @@ import { getDb } from "./local-db";
 
 export const SESSION_COOKIE = "meridian_session";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_ACTIVE_SESSIONS_PER_USER = 10;
 
 export interface SessionUser {
   id: string;
@@ -27,10 +28,46 @@ function isHttpsRequest(request?: Request): boolean {
   return request.url.startsWith("https://");
 }
 
+/**
+ * Verifies that browser state-changing requests (POST / PUT / DELETE) originate
+ * from the same host, blocking cross-site request forgery (CSRF).
+ */
+export function isCrossOriginWrite(request: Request): boolean {
+  const origin = request.headers.get("origin");
+  if (!origin) return false;
+  const expectedHost = (
+    request.headers.get("x-forwarded-host") ??
+    request.headers.get("host") ??
+    ""
+  )
+    .split(",")[0]
+    .trim()
+    .toLowerCase();
+  if (!expectedHost) return false;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    return originHost !== expectedHost;
+  } catch {
+    return true;
+  }
+}
+
 export function createSessionToken(userId: string): string {
   const db = getDb();
   const now = Date.now();
   db.prepare("DELETE FROM sessions WHERE expires_at < ?").run(now);
+
+  // Cap concurrent active sessions per account so abandoned logins cannot bloat DB
+  db.prepare(
+    `DELETE FROM sessions
+     WHERE user_id = ?
+       AND token_hash NOT IN (
+         SELECT token_hash FROM sessions
+         WHERE user_id = ?
+         ORDER BY expires_at DESC
+         LIMIT ?
+       )`
+  ).run(userId, userId, MAX_ACTIVE_SESSIONS_PER_USER - 1);
 
   const raw = crypto.randomBytes(32).toString("hex");
   const expiresAt = now + SESSION_TTL_MS;
@@ -100,7 +137,7 @@ export async function getSessionUser(): Promise<SessionUser | null> {
 export async function destroySession() {
   const store = await cookies();
   const token = store.get(SESSION_COOKIE)?.value;
-  if (!token) return;
+  if (!token || !/^[a-f0-9]{64}$/.test(token)) return;
   const db = getDb();
   db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(hashToken(token));
 }

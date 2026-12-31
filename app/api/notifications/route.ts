@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getSessionUser } from "@/services/database-auth/auth";
+import { getSessionUser, isCrossOriginWrite } from "@/services/database-auth/auth";
 import { getDb } from "@/services/database-auth/local-db";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -11,22 +11,53 @@ export async function GET() {
   }
 
   const db = getDb();
+  const uid = session.id;
+
   const rows = db
     .prepare(
-      `SELECT id, actor_handle AS user, type, text, link, is_read AS isRead, created_at AS createdAt
-       FROM notifications
-       WHERE recipient_id = ?
-       ORDER BY created_at DESC
+      `SELECT n.id,
+              u.id AS actorId,
+              u.handle AS user,
+              u.avatar_url AS avatarUrl,
+              n.type,
+              n.text,
+              n.link,
+              n.is_read AS isRead,
+              n.created_at AS createdAt,
+              EXISTS(
+                SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = u.id
+              ) AS isFollowingActor
+       FROM notifications n
+       JOIN users u ON (
+         (n.actor_id != '' AND u.id = n.actor_id)
+         OR (n.actor_id = '' AND lower(u.handle) = lower(n.actor_handle))
+       )
+       WHERE n.recipient_id = ?
+         AND NOT EXISTS (
+           SELECT 1 FROM blocked_users bu
+           WHERE (bu.blocker_id = ? AND bu.blocked_id = u.id)
+              OR (bu.blocker_id = u.id AND bu.blocked_id = ?)
+         )
+         AND (
+           n.type != 'follows'
+           OR EXISTS (
+             SELECT 1 FROM follows f WHERE f.follower_id = u.id AND f.following_id = ?
+           )
+         )
+       ORDER BY n.created_at DESC
        LIMIT 40`
     )
-    .all(session.id) as Array<{
+    .all(uid, uid, uid, uid, uid) as Array<{
     id: string;
+    actorId: string;
     user: string;
+    avatarUrl: string;
     type: string;
     text: string;
     link: string;
     isRead: number;
     createdAt: number;
+    isFollowingActor: number;
   }>;
 
   const now = Date.now();
@@ -50,11 +81,17 @@ export async function GET() {
 
     return {
       id: r.id,
+      actorId: r.actorId,
       user: r.user,
+      avatarUrl: r.avatarUrl,
       type: r.type,
       text: r.text,
-      link: r.link,
+      link:
+        r.type === "follows"
+          ? `/profile?handle=${encodeURIComponent(r.user)}`
+          : r.link,
       isRead: Boolean(r.isRead),
+      isFollowingActor: Boolean(r.isFollowingActor),
       group,
       time,
     };
@@ -64,7 +101,10 @@ export async function GET() {
   return NextResponse.json({ ok: true, notifications, unread });
 }
 
-export async function POST() {
+export async function POST(request: Request) {
+  if (isCrossOriginWrite(request)) {
+    return NextResponse.json({ ok: false }, { status: 403 });
+  }
   const session = await getSessionUser();
   if (!session) {
     return NextResponse.json({ ok: false }, { status: 401 });
