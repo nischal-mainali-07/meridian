@@ -10,44 +10,10 @@ export async function GET() {
     return NextResponse.json({ ok: true, notifications: [], unread: 0 });
   }
 
-  const db = getDb();
+  const db = await getDb();
   const uid = session.id;
 
-  const rows = db
-    .prepare(
-      `SELECT n.id,
-              u.id AS actorId,
-              u.handle AS user,
-              u.avatar_url AS avatarUrl,
-              n.type,
-              n.text,
-              n.link,
-              n.is_read AS isRead,
-              n.created_at AS createdAt,
-              EXISTS(
-                SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = u.id
-              ) AS isFollowingActor
-       FROM notifications n
-       JOIN users u ON (
-         (n.actor_id != '' AND u.id = n.actor_id)
-         OR (n.actor_id = '' AND lower(u.handle) = lower(n.actor_handle))
-       )
-       WHERE n.recipient_id = ?
-         AND NOT EXISTS (
-           SELECT 1 FROM blocked_users bu
-           WHERE (bu.blocker_id = ? AND bu.blocked_id = u.id)
-              OR (bu.blocker_id = u.id AND bu.blocked_id = ?)
-         )
-         AND (
-           n.type != 'follows'
-           OR EXISTS (
-             SELECT 1 FROM follows f WHERE f.follower_id = u.id AND f.following_id = ?
-           )
-         )
-       ORDER BY n.created_at DESC
-       LIMIT 40`
-    )
-    .all(uid, uid, uid, uid, uid) as Array<{
+  const rows = await db.all<{
     id: string;
     actorId: string;
     user: string;
@@ -58,14 +24,52 @@ export async function GET() {
     isRead: number;
     createdAt: number;
     isFollowingActor: number;
-  }>;
+  }>(
+    `SELECT n.id,
+            u.id AS actorId,
+            u.handle AS user,
+            u.avatar_url AS avatarUrl,
+            n.type,
+            n.text,
+            n.link,
+            n.is_read AS isRead,
+            n.created_at AS createdAt,
+            EXISTS(
+              SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = u.id
+            ) AS isFollowingActor
+     FROM notifications n
+     JOIN users u ON (
+       (n.actor_id != '' AND u.id = n.actor_id)
+       OR (n.actor_id = '' AND lower(u.handle) = lower(n.actor_handle))
+     )
+     WHERE n.recipient_id = ?
+       AND NOT EXISTS (
+         SELECT 1 FROM blocked_users bu
+         WHERE (bu.blocker_id = ? AND bu.blocked_id = u.id)
+            OR (bu.blocker_id = u.id AND bu.blocked_id = ?)
+       )
+       AND (
+         n.type != 'follows'
+         OR EXISTS (
+           SELECT 1 FROM follows f WHERE f.follower_id = u.id AND f.following_id = ?
+         )
+       )
+     ORDER BY n.created_at DESC
+     LIMIT 40`,
+    uid,
+    uid,
+    uid,
+    uid,
+    uid
+  );
 
   const now = Date.now();
   const startOfToday = new Date().setHours(0, 0, 0, 0);
   const startOfYesterday = startOfToday - DAY_MS;
 
   const notifications = rows.map((r) => {
-    const diffMin = Math.max(1, Math.floor((now - r.createdAt) / 60000));
+    const createdAt = Number(r.createdAt);
+    const diffMin = Math.max(1, Math.floor((now - createdAt) / 60000));
     const time =
       diffMin < 60
         ? `${diffMin}m`
@@ -73,9 +77,9 @@ export async function GET() {
         ? `${Math.floor(diffMin / 60)}h`
         : `${Math.floor(diffMin / 1440)}d`;
     const group =
-      r.createdAt >= startOfToday
+      createdAt >= startOfToday
         ? "Today"
-        : r.createdAt >= startOfYesterday
+        : createdAt >= startOfYesterday
         ? "Yesterday"
         : "Earlier";
 
@@ -109,7 +113,7 @@ export async function POST(request: Request) {
   if (!session) {
     return NextResponse.json({ ok: false }, { status: 401 });
   }
-  const db = getDb();
-  db.prepare("UPDATE notifications SET is_read = 1 WHERE recipient_id = ?").run(session.id);
+  const db = await getDb();
+  await db.run("UPDATE notifications SET is_read = 1 WHERE recipient_id = ?", session.id);
   return NextResponse.json({ ok: true });
 }

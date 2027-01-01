@@ -13,7 +13,7 @@ const nextConfig: NextConfig = {
   images: {
     unoptimized: true,
   },
-  serverExternalPackages: ["node:sqlite", "nodemailer"],
+  serverExternalPackages: ["node:sqlite", "nodemailer", "@libsql/client"],
   async headers() {
     return [
       {

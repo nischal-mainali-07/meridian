@@ -11,7 +11,6 @@ import {
   cleanupOrphanedMediaFile,
   getDb,
   hashPasswordAsync,
-  runInTransaction,
   verifyPasswordAsync,
 } from "@/services/database-auth/local-db";
 import { checkRateLimit } from "@/services/database-auth/rate-limit";
@@ -19,6 +18,12 @@ import { sanitizeText } from "@/shared/utils/security";
 
 const USERNAME_RE = /^[a-z0-9](?:[a-z0-9._-]{1,22}[a-z0-9])?$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+function isManagedMediaUrl(url: string | undefined | null): url is string {
+  return Boolean(
+    url && (url.startsWith("/api/media/") || url.includes("res.cloudinary.com/"))
+  );
+}
 
 export async function GET() {
   const session = await getSessionUser();
@@ -29,44 +34,44 @@ export async function GET() {
     );
   }
 
-  const db = getDb();
+  const db = await getDb();
   const uid = session.id;
-  const row = db
-    .prepare("SELECT * FROM user_settings WHERE user_id = ?")
-    .get(uid) as Record<string, unknown> | undefined;
-  const userRow = db
-    .prepare(
-      "SELECT id, name, handle, email, role, protected_mode, drift_theme FROM users WHERE id = ?"
-    )
-    .get(uid) as
-    | {
-        id: string;
-        name: string;
-        handle: string;
-        email: string;
-        role: string;
-        protected_mode: number;
-        drift_theme: string;
-      }
-    | undefined;
-  const photos = db
-    .prepare("SELECT COUNT(*) AS c FROM vision_photos WHERE owner_id = ?")
-    .get(uid) as { c: number };
 
-  const blockedUsers = db
-    .prepare(
+  const [row, userRow, photos, blockedUsers] = await Promise.all([
+    db.get<Record<string, unknown>>(
+      "SELECT * FROM user_settings WHERE user_id = ?",
+      uid
+    ),
+    db.get<{
+      id: string;
+      name: string;
+      handle: string;
+      email: string;
+      role: string;
+      protected_mode: number;
+      drift_theme: string;
+    }>(
+      "SELECT id, name, handle, email, role, protected_mode, drift_theme FROM users WHERE id = ?",
+      uid
+    ),
+    db.get<{ c: number }>(
+      "SELECT COUNT(*) AS c FROM vision_photos WHERE owner_id = ?",
+      uid
+    ),
+    db.all(
       `SELECT u.id, u.name, u.handle, u.avatar_url AS avatarUrl
        FROM blocked_users bu
        JOIN users u ON u.id = bu.blocked_id
        WHERE bu.blocker_id = ?
-       ORDER BY bu.created_at DESC`
-    )
-    .all(uid);
+       ORDER BY bu.created_at DESC`,
+      uid
+    ),
+  ]);
 
   return NextResponse.json({
     ok: true,
     signedIn: true,
-    photoCount: photos.c,
+    photoCount: Number(photos?.c ?? 0),
     account: userRow
       ? {
           id: userRow.id,
@@ -137,46 +142,45 @@ export async function PUT(request: Request) {
     const safeMessages = ["everyone", "followers", "mutuals"].includes(b.allowMessages ?? "")
       ? b.allowMessages!
       : "everyone";
-    const db = getDb();
+    const db = await getDb();
 
-    runInTransaction(db, () => {
-      db.prepare(
-        `INSERT INTO user_settings (
-           user_id, private_profile, two_factor_otp, anti_capture, show_watermark,
-           email_alerts, dm_alerts, drift_default, allow_comments, allow_messages, show_activity
-         )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(user_id) DO UPDATE SET
-           private_profile = excluded.private_profile,
-           two_factor_otp = excluded.two_factor_otp,
-           anti_capture = excluded.anti_capture,
-           show_watermark = excluded.show_watermark,
-           email_alerts = excluded.email_alerts,
-           dm_alerts = excluded.dm_alerts,
-           drift_default = excluded.drift_default,
-           allow_comments = excluded.allow_comments,
-           allow_messages = excluded.allow_messages,
-           show_activity = excluded.show_activity`
-      ).run(
-        session.id,
-        b.privateProfile ? 1 : 0,
-        b.twoFactorOtp ? 1 : 0,
-        b.antiCapture ? 1 : 0,
-        b.showWatermark ? 1 : 0,
-        b.emailAlerts ? 1 : 0,
-        b.dmAlerts ? 1 : 0,
-        safeDrift,
-        safeComments,
-        safeMessages,
-        b.showActivity === false ? 0 : 1
-      );
-
-      db.prepare("UPDATE users SET protected_mode = ?, drift_theme = ? WHERE id = ?").run(
-        b.antiCapture ? 1 : 0,
-        safeDrift,
-        session.id
-      );
-    });
+    await db.batch([
+      {
+        sql: `INSERT INTO user_settings (
+                user_id, private_profile, two_factor_otp, anti_capture, show_watermark,
+                email_alerts, dm_alerts, drift_default, allow_comments, allow_messages, show_activity
+              )
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(user_id) DO UPDATE SET
+                private_profile = excluded.private_profile,
+                two_factor_otp = excluded.two_factor_otp,
+                anti_capture = excluded.anti_capture,
+                show_watermark = excluded.show_watermark,
+                email_alerts = excluded.email_alerts,
+                dm_alerts = excluded.dm_alerts,
+                drift_default = excluded.drift_default,
+                allow_comments = excluded.allow_comments,
+                allow_messages = excluded.allow_messages,
+                show_activity = excluded.show_activity`,
+        args: [
+          session.id,
+          b.privateProfile ? 1 : 0,
+          b.twoFactorOtp ? 1 : 0,
+          b.antiCapture ? 1 : 0,
+          b.showWatermark ? 1 : 0,
+          b.emailAlerts ? 1 : 0,
+          b.dmAlerts ? 1 : 0,
+          safeDrift,
+          safeComments,
+          safeMessages,
+          b.showActivity === false ? 0 : 1,
+        ],
+      },
+      {
+        sql: "UPDATE users SET protected_mode = ?, drift_theme = ? WHERE id = ?",
+        args: [b.antiCapture ? 1 : 0, safeDrift, session.id],
+      },
+    ]);
 
     return NextResponse.json({ ok: true });
   } catch {
@@ -217,7 +221,7 @@ export async function POST(request: Request) {
       password?: string;
     };
 
-    const db = getDb();
+    const db = await getDb();
     const uid = session.id;
 
     if (body.action === "updateAccount") {
@@ -257,19 +261,24 @@ export async function POST(request: Request) {
 
       const nextHandle = `@${cleanedHandle}`;
 
-      const emailConflict = db
-        .prepare("SELECT id FROM users WHERE lower(email) = lower(?) AND id != ?")
-        .get(email, uid);
+      const [emailConflict, handleConflict] = await Promise.all([
+        db.get(
+          "SELECT id FROM users WHERE lower(email) = lower(?) AND id != ?",
+          email,
+          uid
+        ),
+        db.get(
+          "SELECT id FROM users WHERE lower(handle) = lower(?) AND id != ?",
+          nextHandle,
+          uid
+        ),
+      ]);
       if (emailConflict) {
         return NextResponse.json(
           { ok: false, message: "Another account already uses this email." },
           { status: 409 }
         );
       }
-
-      const handleConflict = db
-        .prepare("SELECT id FROM users WHERE lower(handle) = lower(?) AND id != ?")
-        .get(nextHandle, uid);
       if (handleConflict) {
         return NextResponse.json(
           { ok: false, message: `${nextHandle} is already taken.` },
@@ -278,39 +287,47 @@ export async function POST(request: Request) {
       }
 
       const oldHandle = session.handle;
+      const stmts: Array<{ sql: string; args: Array<string | number> }> = [
+        {
+          sql: "UPDATE users SET name = ?, email = ?, handle = ? WHERE id = ?",
+          args: [name, email, nextHandle, uid],
+        },
+        {
+          sql: "UPDATE feed_posts SET author_name = ?, author_handle = ? WHERE author_id = ?",
+          args: [name, nextHandle, uid],
+        },
+        {
+          sql: "UPDATE reels SET author_handle = ? WHERE owner_id = ?",
+          args: [nextHandle, uid],
+        },
+      ];
 
-      runInTransaction(db, () => {
-        db.prepare("UPDATE users SET name = ?, email = ?, handle = ? WHERE id = ?").run(
-          name,
-          email,
-          nextHandle,
-          uid
+      if (oldHandle.toLowerCase() !== nextHandle.toLowerCase()) {
+        stmts.push(
+          {
+            sql: "UPDATE feed_comments SET author_handle = ? WHERE lower(author_handle) = lower(?)",
+            args: [nextHandle, oldHandle],
+          },
+          {
+            sql: "UPDATE reel_comments SET author_handle = ? WHERE lower(author_handle) = lower(?)",
+            args: [nextHandle, oldHandle],
+          },
+          {
+            sql: "UPDATE messages SET sender_name = ? WHERE lower(sender_name) = lower(?)",
+            args: [nextHandle, oldHandle],
+          },
+          {
+            sql: "UPDATE notifications SET actor_handle = ? WHERE actor_id = ? OR lower(actor_handle) = lower(?)",
+            args: [nextHandle, uid, oldHandle],
+          },
+          {
+            sql: "UPDATE channels SET name = ?, subtitle = ? WHERE kind = 'dm' AND lower(subtitle) = lower(?)",
+            args: [name, nextHandle, oldHandle],
+          }
         );
-        db.prepare(
-          "UPDATE feed_posts SET author_name = ?, author_handle = ? WHERE author_id = ?"
-        ).run(name, nextHandle, uid);
-        db.prepare("UPDATE reels SET author_handle = ? WHERE owner_id = ?").run(
-          nextHandle,
-          uid
-        );
-        if (oldHandle.toLowerCase() !== nextHandle.toLowerCase()) {
-          db.prepare(
-            "UPDATE feed_comments SET author_handle = ? WHERE lower(author_handle) = lower(?)"
-          ).run(nextHandle, oldHandle);
-          db.prepare(
-            "UPDATE reel_comments SET author_handle = ? WHERE lower(author_handle) = lower(?)"
-          ).run(nextHandle, oldHandle);
-          db.prepare(
-            "UPDATE messages SET sender_name = ? WHERE lower(sender_name) = lower(?)"
-          ).run(nextHandle, oldHandle);
-          db.prepare(
-            "UPDATE notifications SET actor_handle = ? WHERE actor_id = ? OR lower(actor_handle) = lower(?)"
-          ).run(nextHandle, uid, oldHandle);
-          db.prepare(
-            "UPDATE channels SET name = ?, subtitle = ? WHERE kind = 'dm' AND lower(subtitle) = lower(?)"
-          ).run(name, nextHandle, oldHandle);
-        }
-      });
+      }
+
+      await db.batch(stmts);
 
       return NextResponse.json({
         ok: true,
@@ -329,9 +346,10 @@ export async function POST(request: Request) {
         );
       }
 
-      const userRow = db
-        .prepare("SELECT password_hash FROM users WHERE id = ?")
-        .get(uid) as { password_hash: string } | undefined;
+      const userRow = await db.get<{ password_hash: string }>(
+        "SELECT password_hash FROM users WHERE id = ?",
+        uid
+      );
       if (!userRow || !(await verifyPasswordAsync(currentPassword, userRow.password_hash))) {
         return NextResponse.json(
           { ok: false, message: "Current password is incorrect." },
@@ -340,12 +358,18 @@ export async function POST(request: Request) {
       }
 
       const nextHash = await hashPasswordAsync(newPassword);
-      runInTransaction(db, () => {
-        db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(nextHash, uid);
-        db.prepare("DELETE FROM sessions WHERE user_id = ?").run(uid);
-      });
+      await db.batch([
+        {
+          sql: "UPDATE users SET password_hash = ? WHERE id = ?",
+          args: [nextHash, uid],
+        },
+        {
+          sql: "DELETE FROM sessions WHERE user_id = ?",
+          args: [uid],
+        },
+      ]);
 
-      const freshToken = createSessionToken(uid);
+      const freshToken = await createSessionToken(uid);
       const res = NextResponse.json({
         ok: true,
         message: "Password updated across all devices.",
@@ -357,11 +381,15 @@ export async function POST(request: Request) {
     if (body.action === "block") {
       const raw = (body.handle ?? "").trim();
       const normalized = raw.startsWith("@") ? raw : `@${raw}`;
-      const target = db
-        .prepare("SELECT id, name, handle, avatar_url AS avatarUrl FROM users WHERE lower(handle) = lower(?)")
-        .get(normalized) as
-        | { id: string; name: string; handle: string; avatarUrl: string }
-        | undefined;
+      const target = await db.get<{
+        id: string;
+        name: string;
+        handle: string;
+        avatarUrl: string;
+      }>(
+        "SELECT id, name, handle, avatar_url AS avatarUrl FROM users WHERE lower(handle) = lower(?)",
+        normalized
+      );
       if (!target) {
         return NextResponse.json(
           { ok: false, message: `No user found with handle ${normalized}.` },
@@ -375,25 +403,29 @@ export async function POST(request: Request) {
         );
       }
 
-      runInTransaction(db, () => {
-        db.prepare(
-          "INSERT OR IGNORE INTO blocked_users (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)"
-        ).run(uid, target.id, Date.now());
-        db.prepare(
-          "DELETE FROM follows WHERE (follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ?)"
-        ).run(uid, target.id, target.id, uid);
-        db.prepare(
-          `DELETE FROM notifications
-           WHERE (recipient_id = ? AND (actor_id = ? OR lower(actor_handle) = lower(?)))
-              OR (recipient_id = ? AND (actor_id = ? OR lower(actor_handle) = lower(?)))`
-        ).run(uid, target.id, target.handle, target.id, uid, session.handle);
-      });
+      await db.batch([
+        {
+          sql: "INSERT OR IGNORE INTO blocked_users (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)",
+          args: [uid, target.id, Date.now()],
+        },
+        {
+          sql: "DELETE FROM follows WHERE (follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ?)",
+          args: [uid, target.id, target.id, uid],
+        },
+        {
+          sql: `DELETE FROM notifications
+                WHERE (recipient_id = ? AND (actor_id = ? OR lower(actor_handle) = lower(?)))
+                   OR (recipient_id = ? AND (actor_id = ? OR lower(actor_handle) = lower(?)))`,
+          args: [uid, target.id, target.handle, target.id, uid, session.handle],
+        },
+      ]);
 
       return NextResponse.json({ ok: true, blockedUser: target });
     }
 
     if (body.action === "unblock" && body.targetUserId) {
-      db.prepare("DELETE FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?").run(
+      await db.run(
+        "DELETE FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?",
         uid,
         body.targetUserId
       );
@@ -402,9 +434,10 @@ export async function POST(request: Request) {
 
     if (body.action === "deleteAccount") {
       const pw = body.password ?? "";
-      const userRow = db
-        .prepare("SELECT password_hash, avatar_url FROM users WHERE id = ?")
-        .get(uid) as { password_hash: string; avatar_url: string } | undefined;
+      const userRow = await db.get<{ password_hash: string; avatar_url: string }>(
+        "SELECT password_hash, avatar_url FROM users WHERE id = ?",
+        uid
+      );
 
       if (!userRow || !(await verifyPasswordAsync(pw, userRow.password_hash))) {
         return NextResponse.json(
@@ -414,45 +447,58 @@ export async function POST(request: Request) {
       }
 
       const mediaToClean = new Set<string>();
-      if (userRow.avatar_url?.startsWith("/api/media/")) mediaToClean.add(userRow.avatar_url);
+      if (isManagedMediaUrl(userRow.avatar_url)) mediaToClean.add(userRow.avatar_url);
 
-      for (const q of [
-        "SELECT image_url AS u FROM postcards WHERE owner_id = ?",
-        "SELECT image_url AS u FROM highlights WHERE owner_id = ?",
-        "SELECT image_url AS u FROM vision_photos WHERE owner_id = ?",
-        "SELECT image_url AS u FROM feed_posts WHERE author_id = ?",
-        "SELECT image_url AS u FROM stories WHERE owner_id = ?",
-        "SELECT media_url AS u FROM reels WHERE owner_id = ?",
-      ]) {
-        const rows = db.prepare(q).all(uid) as Array<{ u: string | null }>;
+      const mediaLists = await Promise.all([
+        db.all<{ u: string | null }>("SELECT image_url AS u FROM postcards WHERE owner_id = ?", uid),
+        db.all<{ u: string | null }>("SELECT image_url AS u FROM highlights WHERE owner_id = ?", uid),
+        db.all<{ u: string | null }>("SELECT image_url AS u FROM vision_photos WHERE owner_id = ?", uid),
+        db.all<{ u: string | null }>("SELECT image_url AS u FROM feed_posts WHERE author_id = ?", uid),
+        db.all<{ u: string | null }>("SELECT image_url AS u FROM stories WHERE owner_id = ?", uid),
+        db.all<{ u: string | null }>("SELECT media_url AS u FROM reels WHERE owner_id = ?", uid),
+      ]);
+      for (const rows of mediaLists) {
         for (const r of rows) {
-          if (r.u?.startsWith("/api/media/")) mediaToClean.add(r.u);
+          if (isManagedMediaUrl(r.u)) mediaToClean.add(r.u);
         }
       }
 
       await destroySession();
 
-      runInTransaction(db, () => {
-        db.prepare(
-          "DELETE FROM notifications WHERE actor_id = ? OR lower(actor_handle) = lower(?)"
-        ).run(uid, session.handle);
-        db.prepare("DELETE FROM feed_comments WHERE lower(author_handle) = lower(?)").run(
-          session.handle
-        );
-        db.prepare("DELETE FROM reel_comments WHERE lower(author_handle) = lower(?)").run(
-          session.handle
-        );
-        db.prepare("DELETE FROM feed_posts WHERE author_id = ?").run(uid);
-        db.prepare("DELETE FROM channel_members WHERE user_id = ?").run(uid);
-        db.prepare(
-          "DELETE FROM channels WHERE kind = 'dm' AND (peer_a_id = ? OR peer_b_id = ?)"
-        ).run(uid, uid);
-        db.prepare("DELETE FROM users WHERE id = ?").run(uid);
-      });
+      await db.batch([
+        {
+          sql: "DELETE FROM notifications WHERE actor_id = ? OR lower(actor_handle) = lower(?)",
+          args: [uid, session.handle],
+        },
+        {
+          sql: "DELETE FROM feed_comments WHERE lower(author_handle) = lower(?)",
+          args: [session.handle],
+        },
+        {
+          sql: "DELETE FROM reel_comments WHERE lower(author_handle) = lower(?)",
+          args: [session.handle],
+        },
+        {
+          sql: "DELETE FROM feed_posts WHERE author_id = ?",
+          args: [uid],
+        },
+        {
+          sql: "DELETE FROM channel_members WHERE user_id = ?",
+          args: [uid],
+        },
+        {
+          sql: "DELETE FROM channels WHERE kind = 'dm' AND (peer_a_id = ? OR peer_b_id = ?)",
+          args: [uid, uid],
+        },
+        {
+          sql: "DELETE FROM users WHERE id = ?",
+          args: [uid],
+        },
+      ]);
 
-      for (const url of mediaToClean) {
-        cleanupOrphanedMediaFile(db, url);
-      }
+      await Promise.all(
+        Array.from(mediaToClean).map((url) => cleanupOrphanedMediaFile(db, url))
+      );
 
       const res = NextResponse.json({ ok: true, deleted: true });
       res.cookies.delete(SESSION_COOKIE);

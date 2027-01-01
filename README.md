@@ -81,8 +81,8 @@ flowchart LR
     Client["Next.js 15 + React 19 Client\n(Living Profile · Home · Reels · Inbox)"]
     Auth["Identity & Verification Layer\n(Real Email OTP · Opaque Sessions)"]
     API["Next.js App Router API\n(Access Control · Origin & Rate Guards)"]
-    DB[("Relational Store\n(Transactional WAL Engine)")]
-    Vault[("Streaming Media Vault\n(Signature-Verified Range Delivery)")]
+    DB[("Cloud & Local SQLite\n(Turso libSQL · WAL Fallback)")]
+    Vault[("Cloud Media Vault\n(Cloudinary CDN · Range Fallback)")]
 
     Client <-->|"HTTPS / Same-Origin JSON & Streams"| API
     API <--> Auth
@@ -112,8 +112,9 @@ Meridian is engineered with a **defense-in-depth** posture from authentication d
 | **Framework** | Next.js 15 (App Router) |
 | **UI & Rendering** | React 19, Tailwind CSS v4, Lucide Icons, HTML5 2D Canvas |
 | **Language** | TypeScript 5.8 (Strict Mode) |
-| **Backend & Persistence** | Next.js Route Handlers, Transactional SQLite (`WAL` concurrency mode) |
-| **Transactional Email** | Nodemailer (SMTP / App Password compatible) |
+| **Backend & Persistence** | Next.js Route Handlers, Turso Cloud SQLite (`@libsql/client`) with local `WAL` fallback |
+| **Media Vault & CDN** | Cloudinary Signed Direct Streaming (up to 200 MB HD video) with local Range fallback |
+| **Transactional Email** | Brevo HTTPS API, Resend API, or Nodemailer SMTP |
 | **Music Integration** | Official Spotify Embeds & oEmbed Metadata Resolution (No paid API key required) |
 
 ---
@@ -145,10 +146,16 @@ Update `.env.local` with your own mail sender settings:
 
 | Variable | Required | Description |
 | :--- | :---: | :--- |
-| `SMTP_HOST` | Yes | Your SMTP server hostname (for example `smtp.gmail.com`) |
-| `SMTP_PORT` | Yes | SMTP port (`465` for implicit TLS or `587` for STARTTLS) |
-| `SMTP_USER` | Yes | Sender email address used to dispatch OTP verification emails |
-| `SMTP_PASS` | Yes | App-specific SMTP password (**never** commit this value) |
+| `TURSO_DATABASE_URL` | Recommended | Permanent Turso Cloud SQLite URL (`libsql://...`; falls back to local disk if omitted) |
+| `TURSO_AUTH_TOKEN` | Recommended | Turso database authentication token (**never** commit this value) |
+| `CLOUDINARY_CLOUD_NAME` | Recommended | Cloudinary cloud name for permanent photo & 200 MB video storage |
+| `CLOUDINARY_API_KEY` | Recommended | Cloudinary API key for signed browser uploads |
+| `CLOUDINARY_API_SECRET` | Recommended | Cloudinary API secret (**never** commit this value) |
+| `BREVO_API_KEY` | Cloud Option | Transactional HTTPS email key for hosts that block outbound SMTP ports |
+| `SMTP_HOST` | Local Option | Your SMTP server hostname (for example `smtp.gmail.com`) |
+| `SMTP_PORT` | Local Option | SMTP port (`465` for implicit TLS or `587` for STARTTLS) |
+| `SMTP_USER` | Local Option | Sender email address used to dispatch OTP verification emails |
+| `SMTP_PASS` | Local Option | App-specific SMTP password (**never** commit this value) |
 | `EMAIL_FROM` | Optional | Custom sender display header (defaults to `"Meridian <SMTP_USER>"`) |
 | `SEED_DEMO_DATA` | Optional | Set to `false` on production deployments to start with an empty database |
 

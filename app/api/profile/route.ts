@@ -6,7 +6,7 @@ import {
   cleanupOrphanedMediaFile,
   getDb,
   isBlockedBetween,
-  runInTransaction,
+  type DbExecutor,
 } from "@/services/database-auth/local-db";
 import { checkRateLimit } from "@/services/database-auth/rate-limit";
 import {
@@ -26,6 +26,12 @@ type OwnedTable =
   | "albums"
   | "vision_photos";
 
+function isManagedMediaUrl(url: string | undefined | null): url is string {
+  return Boolean(
+    url && (url.startsWith("/api/media/") || url.includes("res.cloudinary.com/"))
+  );
+}
+
 function sanitizeMediaPath(value: string | undefined | null): string {
   const trimmed = (value ?? "").trim();
   if (!trimmed) return "";
@@ -35,19 +41,20 @@ function sanitizeMediaPath(value: string | undefined | null): string {
   return sanitizeImageUrl(trimmed);
 }
 
-function ensureOwnedRowId(
-  db: ReturnType<typeof getDb>,
+async function ensureOwnedRowId(
+  db: DbExecutor,
   table: OwnedTable,
   rawId: string | undefined,
   uid: string,
   prefix: string,
   usedIds: Set<string>
-): string {
+): Promise<string> {
   const cleaned = sanitizeText(rawId ?? "", 64);
   if (cleaned && !usedIds.has(cleaned)) {
-    const conflict = db
-      .prepare(`SELECT owner_id FROM ${table} WHERE id = ?`)
-      .get(cleaned) as { owner_id: string } | undefined;
+    const conflict = await db.get<{ owner_id: string }>(
+      `SELECT owner_id FROM ${table} WHERE id = ?`,
+      cleaned
+    );
     if (!conflict || conflict.owner_id === uid) {
       usedIds.add(cleaned);
       return cleaned;
@@ -69,15 +76,17 @@ export async function GET(request: Request) {
 
   const { searchParams } = new URL(request.url);
   const requestedHandle = searchParams.get("handle")?.trim();
-  const db = getDb();
+  const db = await getDb();
 
   const user = requestedHandle
-    ? (db
-        .prepare("SELECT * FROM users WHERE lower(handle) = lower(?)")
-        .get(requestedHandle) as Record<string, unknown> | undefined)
-    : (db
-        .prepare("SELECT * FROM users WHERE id = ?")
-        .get(session.id) as Record<string, unknown> | undefined);
+    ? await db.get<Record<string, unknown>>(
+        "SELECT * FROM users WHERE lower(handle) = lower(?)",
+        requestedHandle
+      )
+    : await db.get<Record<string, unknown>>(
+        "SELECT * FROM users WHERE id = ?",
+        session.id
+      );
 
   if (!user) {
     return NextResponse.json({ ok: false, message: "Profile not found." }, { status: 404 });
@@ -86,32 +95,49 @@ export async function GET(request: Request) {
   const ownerId = String(user.id);
   const isAuthenticatedOwner = session.id === ownerId;
 
-  if (!isAuthenticatedOwner && isBlockedBetween(db, session.id, ownerId)) {
+  if (!isAuthenticatedOwner && (await isBlockedBetween(db, session.id, ownerId))) {
     return NextResponse.json({ ok: false, message: "Profile unavailable." }, { status: 404 });
   }
 
-  const realPostsCount = (
-    db.prepare("SELECT COUNT(*) as c FROM feed_posts WHERE author_id = ?").get(ownerId) as { c: number }
-  ).c;
-  const realFollowersCount = (
-    db.prepare("SELECT COUNT(*) as c FROM follows WHERE following_id = ?").get(ownerId) as { c: number }
-  ).c;
-  const realFollowingCount = (
-    db.prepare("SELECT COUNT(*) as c FROM follows WHERE follower_id = ?").get(ownerId) as { c: number }
-  ).c;
-  const isFollowing = !isAuthenticatedOwner
-    ? Boolean(
-        db
-          .prepare("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?")
-          .get(session.id, ownerId)
-      )
-    : false;
+  const [
+    postsCountRow,
+    followersCountRow,
+    followingCountRow,
+    followRow,
+    settingsRow,
+    canView,
+  ] = await Promise.all([
+    db.get<{ c: number }>(
+      "SELECT COUNT(*) AS c FROM feed_posts WHERE author_id = ?",
+      ownerId
+    ),
+    db.get<{ c: number }>(
+      "SELECT COUNT(*) AS c FROM follows WHERE following_id = ?",
+      ownerId
+    ),
+    db.get<{ c: number }>(
+      "SELECT COUNT(*) AS c FROM follows WHERE follower_id = ?",
+      ownerId
+    ),
+    !isAuthenticatedOwner
+      ? db.get(
+          "SELECT 1 AS hit FROM follows WHERE follower_id = ? AND following_id = ?",
+          session.id,
+          ownerId
+        )
+      : Promise.resolve(undefined),
+    db.get<{ private_profile: number; show_watermark: number }>(
+      "SELECT private_profile, show_watermark FROM user_settings WHERE user_id = ?",
+      ownerId
+    ),
+    canViewUserContent(db, session.id, ownerId),
+  ]);
 
-  const settingsRow = db
-    .prepare("SELECT private_profile, show_watermark FROM user_settings WHERE user_id = ?")
-    .get(ownerId) as { private_profile: number; show_watermark: number } | undefined;
+  const realPostsCount = Number(postsCountRow?.c ?? 0);
+  const realFollowersCount = Number(followersCountRow?.c ?? 0);
+  const realFollowingCount = Number(followingCountRow?.c ?? 0);
+  const isFollowing = !isAuthenticatedOwner ? Boolean(followRow) : false;
   const showWatermark = Boolean(settingsRow?.show_watermark ?? 1);
-  const canView = canViewUserContent(db, session.id, ownerId);
 
   if (!canView) {
     return NextResponse.json({
@@ -144,36 +170,39 @@ export async function GET(request: Request) {
     });
   }
 
-  const postcards = db
-    .prepare(
-      "SELECT id, title, location, image_url AS imageUrl, accent_color AS accentColor, glow_color AS glowColor FROM postcards WHERE owner_id = ? ORDER BY position ASC"
-    )
-    .all(ownerId);
-  const tracks = db
-    .prepare(
-      "SELECT id, title, artist, spotify_id AS spotifyId, COALESCE(embed_kind, 'track') AS embedKind FROM tracks WHERE owner_id = ? AND spotify_id IS NOT NULL ORDER BY position ASC"
-    )
-    .all(ownerId);
-  const rawNote = db
-    .prepare("SELECT * FROM notes WHERE owner_id = ? AND expires_at > ?")
-    .get(ownerId, Date.now()) as Record<string, unknown> | undefined;
-  const highlights = db
-    .prepare(
-      "SELECT id, label, image_url AS imageUrl, COALESCE(media_kind, 'image') AS mediaKind, caption FROM highlights WHERE owner_id = ? ORDER BY position ASC"
-    )
-    .all(ownerId);
-  const albums = db
-    .prepare("SELECT id, name FROM albums WHERE owner_id = ? ORDER BY position ASC")
-    .all(ownerId);
-  const photos = db
-    .prepare(
-      "SELECT id, title, location, album_id AS albumId, image_url AS imageUrl, bookmarked, tilt_deg AS tiltDeg FROM vision_photos WHERE owner_id = ? ORDER BY position ASC"
-    )
-    .all(ownerId)
-    .map((p) => ({
-      ...(p as Record<string, unknown>),
-      bookmarked: Boolean((p as Record<string, unknown>).bookmarked),
-    }));
+  const [postcards, tracks, rawNote, highlights, albums, rawPhotos] =
+    await Promise.all([
+      db.all(
+        "SELECT id, title, location, image_url AS imageUrl, accent_color AS accentColor, glow_color AS glowColor FROM postcards WHERE owner_id = ? ORDER BY position ASC",
+        ownerId
+      ),
+      db.all(
+        "SELECT id, title, artist, spotify_id AS spotifyId, COALESCE(embed_kind, 'track') AS embedKind FROM tracks WHERE owner_id = ? AND spotify_id IS NOT NULL ORDER BY position ASC",
+        ownerId
+      ),
+      db.get<Record<string, unknown>>(
+        "SELECT * FROM notes WHERE owner_id = ? AND expires_at > ?",
+        ownerId,
+        Date.now()
+      ),
+      db.all(
+        "SELECT id, label, image_url AS imageUrl, COALESCE(media_kind, 'image') AS mediaKind, caption FROM highlights WHERE owner_id = ? ORDER BY position ASC",
+        ownerId
+      ),
+      db.all(
+        "SELECT id, name FROM albums WHERE owner_id = ? ORDER BY position ASC",
+        ownerId
+      ),
+      db.all<Record<string, unknown>>(
+        "SELECT id, title, location, album_id AS albumId, image_url AS imageUrl, bookmarked, tilt_deg AS tiltDeg FROM vision_photos WHERE owner_id = ? ORDER BY position ASC",
+        ownerId
+      ),
+    ]);
+
+  const photos = rawPhotos.map((p) => ({
+    ...p,
+    bookmarked: Boolean(p.bookmarked),
+  }));
 
   return NextResponse.json({
     ok: true,
@@ -202,8 +231,8 @@ export async function GET(request: Request) {
       ? {
           id: rawNote.id,
           text: rawNote.text,
-          createdAt: rawNote.created_at,
-          expiresAt: rawNote.expires_at,
+          createdAt: Number(rawNote.created_at),
+          expiresAt: Number(rawNote.expires_at),
           track: rawNote.track_title
             ? {
                 id: "note-track",
@@ -317,25 +346,22 @@ export async function PUT(request: Request) {
       );
     }
 
-    const db = getDb();
+    const db = await getDb();
     const uid = session.id;
 
     const previousMediaUrls = new Set<string>();
-    const prevUser = db
-      .prepare("SELECT avatar_url FROM users WHERE id = ?")
-      .get(uid) as { avatar_url: string } | undefined;
-    if (prevUser?.avatar_url?.startsWith("/api/media/")) previousMediaUrls.add(prevUser.avatar_url);
-
-    for (const tbl of ["postcards", "highlights", "vision_photos"] as const) {
-      const rows = db
-        .prepare(`SELECT image_url FROM ${tbl} WHERE owner_id = ?`)
-        .all(uid) as Array<{ image_url: string }>;
-      for (const r of rows) {
-        if (r.image_url?.startsWith("/api/media/")) previousMediaUrls.add(r.image_url);
-      }
+    const [prevUser, prevCards, prevHighlights, prevPhotos] = await Promise.all([
+      db.get<{ avatar_url: string }>("SELECT avatar_url FROM users WHERE id = ?", uid),
+      db.all<{ image_url: string }>("SELECT image_url FROM postcards WHERE owner_id = ?", uid),
+      db.all<{ image_url: string }>("SELECT image_url FROM highlights WHERE owner_id = ?", uid),
+      db.all<{ image_url: string }>("SELECT image_url FROM vision_photos WHERE owner_id = ?", uid),
+    ]);
+    if (isManagedMediaUrl(prevUser?.avatar_url)) previousMediaUrls.add(prevUser.avatar_url);
+    for (const r of [...prevCards, ...prevHighlights, ...prevPhotos]) {
+      if (isManagedMediaUrl(r.image_url)) previousMediaUrls.add(r.image_url);
     }
 
-    runInTransaction(db, () => {
+    await db.transaction(async (tx) => {
       if (body.profile) {
         const nextName = sanitizeText(body.profile.name, 40) || session.name;
         const nextRole = sanitizeText(body.profile.role, 28).toUpperCase() || "CREATOR";
@@ -348,9 +374,8 @@ export async function PUT(request: Request) {
           : "water";
         const nextDriftEnabled = body.driftEnabled === false ? 0 : 1;
 
-        db.prepare(
-          `UPDATE users SET name = ?, role = ?, bio = ?, avatar_url = ?, protected_mode = ?, layout_mode = ?, drift_theme = ?, drift_enabled = ? WHERE id = ?`
-        ).run(
+        await tx.run(
+          `UPDATE users SET name = ?, role = ?, bio = ?, avatar_url = ?, protected_mode = ?, layout_mode = ?, drift_theme = ?, drift_enabled = ? WHERE id = ?`,
           nextName,
           nextRole,
           nextBio,
@@ -362,18 +387,25 @@ export async function PUT(request: Request) {
           uid
         );
 
-        db.prepare(
+        await tx.run(
           `INSERT INTO user_settings (user_id, anti_capture, drift_default)
            VALUES (?, ?, ?)
            ON CONFLICT(user_id) DO UPDATE SET
              anti_capture = excluded.anti_capture,
-             drift_default = excluded.drift_default`
-        ).run(uid, nextProtected, nextDrift);
+             drift_default = excluded.drift_default`,
+          uid,
+          nextProtected,
+          nextDrift
+        );
 
-        db.prepare(
-          "UPDATE feed_posts SET author_name = ?, author_avatar = ? WHERE author_id = ?"
-        ).run(nextName, nextAvatar, uid);
-        db.prepare("UPDATE reels SET author_avatar = ? WHERE owner_id = ?").run(
+        await tx.run(
+          "UPDATE feed_posts SET author_name = ?, author_avatar = ? WHERE author_id = ?",
+          nextName,
+          nextAvatar,
+          uid
+        );
+        await tx.run(
+          "UPDATE reels SET author_avatar = ? WHERE owner_id = ?",
           nextAvatar,
           uid
         );
@@ -381,16 +413,16 @@ export async function PUT(request: Request) {
 
       if (Array.isArray(body.postcards)) {
         const usedIds = new Set<string>();
-        db.prepare("DELETE FROM postcards WHERE owner_id = ?").run(uid);
-        const ins = db.prepare(
-          "INSERT INTO postcards (id, owner_id, title, location, image_url, accent_color, glow_color, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-        );
-        body.postcards.slice(0, 12).forEach((c, i) => {
+        await tx.run("DELETE FROM postcards WHERE owner_id = ?", uid);
+        const cards = body.postcards.slice(0, 12);
+        for (let i = 0; i < cards.length; i++) {
+          const c = cards[i];
           const safeImg = sanitizeImageUrl(c.imageUrl);
-          if (!safeImg) return;
+          if (!safeImg) continue;
           const safeColor = sanitizeHexColor(c.accentColor, "#eb6a52");
-          const safeId = ensureOwnedRowId(db, "postcards", c.id, uid, "pc", usedIds);
-          ins.run(
+          const safeId = await ensureOwnedRowId(tx, "postcards", c.id, uid, "pc", usedIds);
+          await tx.run(
+            "INSERT INTO postcards (id, owner_id, title, location, image_url, accent_color, glow_color, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             safeId,
             uid,
             sanitizeText(c.title, 36),
@@ -400,25 +432,25 @@ export async function PUT(request: Request) {
             deriveDarkGlow(safeColor),
             i
           );
-        });
+        }
       }
 
       if (Array.isArray(body.tracks)) {
         const usedIds = new Set<string>();
-        db.prepare("DELETE FROM tracks WHERE owner_id = ?").run(uid);
-        const ins = db.prepare(
-          "INSERT INTO tracks (id, owner_id, title, artist, spotify_id, embed_kind, audio_url, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-        );
-        body.tracks.slice(0, 30).forEach((t, i) => {
+        await tx.run("DELETE FROM tracks WHERE owner_id = ?", uid);
+        const tracks = body.tracks.slice(0, 30);
+        for (let i = 0; i < tracks.length; i++) {
+          const t = tracks[i];
           const safeTitle = sanitizeText(t.title, 60);
           const safeSpotify =
             t.spotifyId && /^[a-zA-Z0-9]{22}$/.test(t.spotifyId) ? t.spotifyId : null;
-          if (!safeTitle || !safeSpotify) return;
-          const safeId = ensureOwnedRowId(db, "tracks", t.id, uid, "tr", usedIds);
+          if (!safeTitle || !safeSpotify) continue;
+          const safeId = await ensureOwnedRowId(tx, "tracks", t.id, uid, "tr", usedIds);
           const safeKind = ["track", "playlist", "album"].includes(t.embedKind ?? "")
             ? t.embedKind!
             : "track";
-          ins.run(
+          await tx.run(
+            "INSERT INTO tracks (id, owner_id, title, artist, spotify_id, embed_kind, audio_url, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             safeId,
             uid,
             safeTitle,
@@ -428,11 +460,11 @@ export async function PUT(request: Request) {
             null,
             i
           );
-        });
+        }
       }
 
       if (body.note !== undefined) {
-        db.prepare("DELETE FROM notes WHERE owner_id = ?").run(uid);
+        await tx.run("DELETE FROM notes WHERE owner_id = ?", uid);
         if (body.note) {
           const safeText = sanitizeText(body.note.text, 80);
           if (safeText) {
@@ -446,8 +478,8 @@ export async function PUT(request: Request) {
               maxExpiry,
               Math.max(now + 60_000, Number(body.note.expiresAt) || maxExpiry)
             );
-            const safeNoteId = ensureOwnedRowId(
-              db,
+            const safeNoteId = await ensureOwnedRowId(
+              tx,
               "notes",
               body.note.id,
               uid,
@@ -464,9 +496,8 @@ export async function PUT(request: Request) {
               ? body.note.track!.embedKind!
               : "track";
 
-            db.prepare(
-              "INSERT INTO notes (id, owner_id, text, track_title, track_artist, spotify_id, embed_kind, audio_url, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)"
-            ).run(
+            await tx.run(
+              "INSERT INTO notes (id, owner_id, text, track_title, track_artist, spotify_id, embed_kind, audio_url, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
               safeNoteId,
               uid,
               safeText,
@@ -487,18 +518,26 @@ export async function PUT(request: Request) {
 
       if (Array.isArray(body.highlights)) {
         const usedIds = new Set<string>();
-        db.prepare("DELETE FROM highlights WHERE owner_id = ?").run(uid);
-        const ins = db.prepare(
-          "INSERT INTO highlights (id, owner_id, label, image_url, media_kind, caption, position) VALUES (?, ?, ?, ?, ?, ?, ?)"
-        );
-        body.highlights.slice(0, 20).forEach((h, i) => {
+        await tx.run("DELETE FROM highlights WHERE owner_id = ?", uid);
+        const hls = body.highlights.slice(0, 20);
+        for (let i = 0; i < hls.length; i++) {
+          const h = hls[i];
           const safeMedia = sanitizeMediaPath(h.imageUrl);
-          if (!safeMedia) return;
+          if (!safeMedia) continue;
           const safeLabel = sanitizeText(h.label, 24);
-          const safeId = ensureOwnedRowId(db, "highlights", h.id, uid, "hl", usedIds);
+          const safeId = await ensureOwnedRowId(tx, "highlights", h.id, uid, "hl", usedIds);
           const safeKind = h.mediaKind === "video" ? "video" : "image";
-          ins.run(safeId, uid, safeLabel, safeMedia, safeKind, sanitizeText(h.caption, 80), i);
-        });
+          await tx.run(
+            "INSERT INTO highlights (id, owner_id, label, image_url, media_kind, caption, position) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            safeId,
+            uid,
+            safeLabel,
+            safeMedia,
+            safeKind,
+            sanitizeText(h.caption, 80),
+            i
+          );
+        }
       }
 
       const albumIdMap = new Map<string, string>();
@@ -506,22 +545,28 @@ export async function PUT(request: Request) {
 
       if (Array.isArray(body.albums)) {
         const usedIds = new Set<string>();
-        db.prepare("DELETE FROM albums WHERE owner_id = ?").run(uid);
-        const ins = db.prepare(
-          "INSERT INTO albums (id, owner_id, name, position) VALUES (?, ?, ?, ?)"
-        );
-        body.albums.slice(0, 16).forEach((a, i) => {
+        await tx.run("DELETE FROM albums WHERE owner_id = ?", uid);
+        const albs = body.albums.slice(0, 16);
+        for (let i = 0; i < albs.length; i++) {
+          const a = albs[i];
           const safeName = sanitizeText(a.name, 28);
-          if (!safeName) return;
-          const safeId = ensureOwnedRowId(db, "albums", a.id, uid, "alb", usedIds);
+          if (!safeName) continue;
+          const safeId = await ensureOwnedRowId(tx, "albums", a.id, uid, "alb", usedIds);
           albumIdMap.set(a.id, safeId);
           if (!defaultAlbumId) defaultAlbumId = safeId;
-          ins.run(safeId, uid, safeName, i);
-        });
+          await tx.run(
+            "INSERT INTO albums (id, owner_id, name, position) VALUES (?, ?, ?, ?)",
+            safeId,
+            uid,
+            safeName,
+            i
+          );
+        }
       } else {
-        const existingAlbums = db
-          .prepare("SELECT id FROM albums WHERE owner_id = ? ORDER BY position ASC")
-          .all(uid) as Array<{ id: string }>;
+        const existingAlbums = await tx.all<{ id: string }>(
+          "SELECT id FROM albums WHERE owner_id = ? ORDER BY position ASC",
+          uid
+        );
         for (const a of existingAlbums) {
           albumIdMap.set(a.id, a.id);
           if (!defaultAlbumId) defaultAlbumId = a.id;
@@ -530,7 +575,8 @@ export async function PUT(request: Request) {
 
       if (!defaultAlbumId) {
         defaultAlbumId = `alb-${crypto.randomUUID()}`;
-        db.prepare("INSERT INTO albums (id, owner_id, name, position) VALUES (?, ?, 'Highlights', 0)").run(
+        await tx.run(
+          "INSERT INTO albums (id, owner_id, name, position) VALUES (?, ?, 'Highlights', 0)",
           defaultAlbumId,
           uid
         );
@@ -538,16 +584,16 @@ export async function PUT(request: Request) {
 
       if (Array.isArray(body.photos)) {
         const usedIds = new Set<string>();
-        db.prepare("DELETE FROM vision_photos WHERE owner_id = ?").run(uid);
-        const ins = db.prepare(
-          "INSERT INTO vision_photos (id, owner_id, album_id, title, location, image_url, bookmarked, tilt_deg, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        );
-        body.photos.slice(0, MAX_VISION_PHOTOS).forEach((p, i) => {
+        await tx.run("DELETE FROM vision_photos WHERE owner_id = ?", uid);
+        const photos = body.photos.slice(0, MAX_VISION_PHOTOS);
+        for (let i = 0; i < photos.length; i++) {
+          const p = photos[i];
           const safeImg = sanitizeImageUrl(p.imageUrl);
-          if (!safeImg) return;
-          const safeId = ensureOwnedRowId(db, "vision_photos", p.id, uid, "ph", usedIds);
+          if (!safeImg) continue;
+          const safeId = await ensureOwnedRowId(tx, "vision_photos", p.id, uid, "ph", usedIds);
           const resolvedAlbumId = albumIdMap.get(p.albumId) ?? defaultAlbumId;
-          ins.run(
+          await tx.run(
+            "INSERT INTO vision_photos (id, owner_id, album_id, title, location, image_url, bookmarked, tilt_deg, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             safeId,
             uid,
             resolvedAlbumId,
@@ -558,13 +604,13 @@ export async function PUT(request: Request) {
             Number(p.tiltDeg) || 0,
             i
           );
-        });
+        }
       }
     });
 
-    for (const oldUrl of previousMediaUrls) {
-      cleanupOrphanedMediaFile(db, oldUrl);
-    }
+    await Promise.all(
+      Array.from(previousMediaUrls).map((oldUrl) => cleanupOrphanedMediaFile(db, oldUrl))
+    );
 
     return NextResponse.json({ ok: true, saved: true });
   } catch {

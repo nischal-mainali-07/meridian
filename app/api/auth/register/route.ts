@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { isCrossOriginWrite } from "@/services/database-auth/auth";
-import { getDb, hashPasswordAsync, runInTransaction } from "@/services/database-auth/local-db";
+import { getDb, hashPasswordAsync } from "@/services/database-auth/local-db";
 import { checkRateLimit } from "@/services/database-auth/rate-limit";
 import { issueVerificationChallenge } from "@/services/database-auth/verification";
 import { generateAvatarDataUrl, sanitizeText } from "@/shared/utils/security";
@@ -70,11 +70,12 @@ export async function POST(request: Request) {
     }
 
     const handle = `@${cleaned}`;
-    const db = getDb();
+    const db = await getDb();
 
-    const emailExists = db
-      .prepare("SELECT handle FROM users WHERE lower(email) = lower(?)")
-      .get(email) as { handle: string } | undefined;
+    const emailExists = await db.get<{ handle: string }>(
+      "SELECT handle FROM users WHERE lower(email) = lower(?)",
+      email
+    );
     if (emailExists) {
       return NextResponse.json(
         {
@@ -85,9 +86,10 @@ export async function POST(request: Request) {
       );
     }
 
-    const handleExists = db
-      .prepare("SELECT id FROM users WHERE lower(handle) = lower(?)")
-      .get(handle);
+    const handleExists = await db.get(
+      "SELECT id FROM users WHERE lower(handle) = lower(?)",
+      handle
+    );
     if (handleExists) {
       return NextResponse.json(
         { ok: false, message: `${handle} is already taken. Please pick another username.` },
@@ -100,32 +102,35 @@ export async function POST(request: Request) {
     const defaultAvatar = generateAvatarDataUrl(name, "#eb6a52");
     const passwordHash = await hashPasswordAsync(password);
 
-    runInTransaction(db, () => {
-      db.prepare(
-        `INSERT INTO users (id, email, password_hash, name, handle, role, bio, avatar_url, posts_count, followers_count, following_count, protected_mode, layout_mode, drift_theme, drift_enabled, email_verified, created_at)
-         VALUES (?, ?, ?, ?, ?, 'CREATOR', ?, ?, 0, '0', 0, 1, 'messy', 'water', 1, 0, ?)`
-      ).run(
-        userId,
-        email,
-        passwordHash,
-        name,
-        handle,
-        "Welcome to my Meridian profile. Click Edit to personalize your photos and theme.",
-        defaultAvatar,
-        now
-      );
-
-      db.prepare(
-        `INSERT INTO postcards (id, owner_id, title, location, image_url, accent_color, glow_color, position)
-         VALUES (?, ?, 'Crimson Dusk', 'MARRAKESH', 'https://images.unsplash.com/photo-1539020140153-e479b8c22e70?auto=format&fit=crop&w=900&q=80', '#eb6a52', '#6e2920', 0)`
-      ).run(`pc-${crypto.randomUUID()}`, userId);
-
-      db.prepare(
-        `INSERT INTO albums (id, owner_id, name, position) VALUES (?, ?, 'Highlights', 0)`
-      ).run(`alb-${crypto.randomUUID()}`, userId);
-
-      db.prepare(`INSERT INTO user_settings (user_id) VALUES (?)`).run(userId);
-    });
+    await db.batch([
+      {
+        sql: `INSERT INTO users (id, email, password_hash, name, handle, role, bio, avatar_url, posts_count, followers_count, following_count, protected_mode, layout_mode, drift_theme, drift_enabled, email_verified, created_at)
+              VALUES (?, ?, ?, ?, ?, 'CREATOR', ?, ?, 0, '0', 0, 1, 'messy', 'water', 1, 0, ?)`,
+        args: [
+          userId,
+          email,
+          passwordHash,
+          name,
+          handle,
+          "Welcome to my Meridian profile. Click Edit to personalize your photos and theme.",
+          defaultAvatar,
+          now,
+        ],
+      },
+      {
+        sql: `INSERT INTO postcards (id, owner_id, title, location, image_url, accent_color, glow_color, position)
+              VALUES (?, ?, 'Crimson Dusk', 'MARRAKESH', 'https://images.unsplash.com/photo-1539020140153-e479b8c22e70?auto=format&fit=crop&w=900&q=80', '#eb6a52', '#6e2920', 0)`,
+        args: [`pc-${crypto.randomUUID()}`, userId],
+      },
+      {
+        sql: `INSERT INTO albums (id, owner_id, name, position) VALUES (?, ?, 'Highlights', 0)`,
+        args: [`alb-${crypto.randomUUID()}`, userId],
+      },
+      {
+        sql: `INSERT INTO user_settings (user_id) VALUES (?)`,
+        args: [userId],
+      },
+    ]);
 
     const challenge = await issueVerificationChallenge(
       db,
@@ -135,7 +140,7 @@ export async function POST(request: Request) {
     );
 
     if (!challenge.ok) {
-      db.prepare("DELETE FROM users WHERE id = ?").run(userId);
+      await db.run("DELETE FROM users WHERE id = ?", userId);
       return NextResponse.json(
         { ok: false, message: challenge.error },
         { status: 503 }

@@ -34,11 +34,12 @@ export async function GET(request: Request) {
     });
   }
 
-  const db = getDb();
+  const db = await getDb();
   const handle = `@${raw}`;
-  const exists = db
-    .prepare("SELECT id FROM users WHERE lower(handle) = lower(?)")
-    .get(handle);
+  const exists = await db.get(
+    "SELECT id FROM users WHERE lower(handle) = lower(?)",
+    handle
+  );
 
   if (exists) {
     return NextResponse.json({

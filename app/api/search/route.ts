@@ -17,13 +17,13 @@ export async function GET(request: Request) {
 
   const { searchParams } = new URL(request.url);
   const rawQ = sanitizeText(searchParams.get("q") ?? "", 60);
-  const db = getDb();
+  const db = await getDb();
   const uid = session.id;
   const pattern = `%${escapeLikePattern(rawQ)}%`;
 
-  const users = rawQ
-    ? db
-        .prepare(
+  const [users, items] = await Promise.all([
+    rawQ
+      ? db.all(
           `SELECT id, name, handle, role, avatar_url AS avatarUrl
            FROM users
            WHERE NOT EXISTS (
@@ -36,11 +36,14 @@ export async function GET(request: Request) {
                 OR lower(handle) LIKE lower(?) ESCAPE '\\'
                 OR lower(bio) LIKE lower(?) ESCAPE '\\'
                  )
-           ORDER BY name ASC LIMIT 16`
+           ORDER BY name ASC LIMIT 16`,
+          uid,
+          uid,
+          pattern,
+          pattern,
+          pattern
         )
-        .all(uid, uid, pattern, pattern, pattern)
-    : db
-        .prepare(
+      : db.all(
           `SELECT id, name, handle, role, avatar_url AS avatarUrl
            FROM users
            WHERE NOT EXISTS (
@@ -48,13 +51,12 @@ export async function GET(request: Request) {
              WHERE (bu.blocker_id = ? AND bu.blocked_id = users.id)
                 OR (bu.blocker_id = users.id AND bu.blocked_id = ?)
            )
-           ORDER BY created_at DESC LIMIT 16`
-        )
-        .all(uid, uid);
-
-  const items = rawQ
-    ? db
-        .prepare(
+           ORDER BY created_at DESC LIMIT 16`,
+          uid,
+          uid
+        ),
+    rawQ
+      ? db.all(
           `SELECT pc.id, pc.title, pc.location, pc.image_url AS imageUrl, 'postcard' AS kind, u.handle AS ownerHandle
            FROM postcards pc
            JOIN users u ON u.id = pc.owner_id
@@ -95,9 +97,7 @@ export async function GET(request: Request) {
                    SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = fp.author_id
                  ))
              AND (lower(fp.caption) LIKE lower(?) ESCAPE '\\' OR lower(fp.location) LIKE lower(?) ESCAPE '\\')
-           LIMIT 32`
-        )
-        .all(
+           LIMIT 32`,
           uid,
           uid,
           uid,
@@ -117,8 +117,7 @@ export async function GET(request: Request) {
           pattern,
           pattern
         )
-    : db
-        .prepare(
+      : db.all(
           `SELECT pc.id, pc.title, pc.location, pc.image_url AS imageUrl, 'postcard' AS kind, u.handle AS ownerHandle
            FROM postcards pc
            JOIN users u ON u.id = pc.owner_id
@@ -156,9 +155,7 @@ export async function GET(request: Request) {
              AND (fp.author_id = ? OR COALESCE(us.private_profile, 0) = 0 OR EXISTS (
                    SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = fp.author_id
                  ))
-           LIMIT 32`
-        )
-        .all(
+           LIMIT 32`,
           uid,
           uid,
           uid,
@@ -171,7 +168,8 @@ export async function GET(request: Request) {
           uid,
           uid,
           uid
-        );
+        ),
+  ]);
 
   return NextResponse.json({ ok: true, query: rawQ, users, items });
 }

@@ -52,28 +52,31 @@ export function isCrossOriginWrite(request: Request): boolean {
   }
 }
 
-export function createSessionToken(userId: string): string {
-  const db = getDb();
+export async function createSessionToken(userId: string): Promise<string> {
+  const db = await getDb();
   const now = Date.now();
-  db.prepare("DELETE FROM sessions WHERE expires_at < ?").run(now);
-
-  // Cap concurrent active sessions per account so abandoned logins cannot bloat DB
-  db.prepare(
-    `DELETE FROM sessions
-     WHERE user_id = ?
-       AND token_hash NOT IN (
-         SELECT token_hash FROM sessions
-         WHERE user_id = ?
-         ORDER BY expires_at DESC
-         LIMIT ?
-       )`
-  ).run(userId, userId, MAX_ACTIVE_SESSIONS_PER_USER - 1);
-
   const raw = crypto.randomBytes(32).toString("hex");
   const expiresAt = now + SESSION_TTL_MS;
-  db.prepare(
-    "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)"
-  ).run(hashToken(raw), userId, expiresAt);
+
+  await db.batch([
+    { sql: "DELETE FROM sessions WHERE expires_at < ?", args: [now] },
+    {
+      sql: `DELETE FROM sessions
+            WHERE user_id = ?
+              AND token_hash NOT IN (
+                SELECT token_hash FROM sessions
+                WHERE user_id = ?
+                ORDER BY expires_at DESC
+                LIMIT ?
+              )`,
+      args: [userId, userId, MAX_ACTIVE_SESSIONS_PER_USER - 1],
+    },
+    {
+      sql: "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+      args: [hashToken(raw), userId, expiresAt],
+    },
+  ]);
+
   return raw;
 }
 
@@ -96,31 +99,28 @@ export async function getSessionUser(): Promise<SessionUser | null> {
   const token = store.get(SESSION_COOKIE)?.value;
   if (!token || !/^[a-f0-9]{64}$/.test(token)) return null;
 
-  const db = getDb();
+  const db = await getDb();
   const tokenHash = hashToken(token);
-  const row = db
-    .prepare(
-      `SELECT u.id, u.email, u.name, u.handle, u.role, u.avatar_url, s.expires_at
-       FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ?`
-    )
-    .get(tokenHash) as
-    | {
-        id: string;
-        email: string;
-        name: string;
-        handle: string;
-        role: string;
-        avatar_url: string;
-        expires_at: number;
-      }
-    | undefined;
+  const row = await db.get<{
+    id: string;
+    email: string;
+    name: string;
+    handle: string;
+    role: string;
+    avatar_url: string;
+    expires_at: number;
+  }>(
+    `SELECT u.id, u.email, u.name, u.handle, u.role, u.avatar_url, s.expires_at
+     FROM sessions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = ?`,
+    tokenHash
+  );
 
   if (!row) return null;
 
-  if (row.expires_at < Date.now()) {
-    db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+  if (Number(row.expires_at) < Date.now()) {
+    await db.run("DELETE FROM sessions WHERE token_hash = ?", tokenHash);
     return null;
   }
 
@@ -134,10 +134,10 @@ export async function getSessionUser(): Promise<SessionUser | null> {
   };
 }
 
-export async function destroySession() {
+export async function destroySession(): Promise<void> {
   const store = await cookies();
   const token = store.get(SESSION_COOKIE)?.value;
   if (!token || !/^[a-f0-9]{64}$/.test(token)) return;
-  const db = getDb();
-  db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(hashToken(token));
+  const db = await getDb();
+  await db.run("DELETE FROM sessions WHERE token_hash = ?", hashToken(token));
 }

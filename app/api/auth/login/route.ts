@@ -35,26 +35,24 @@ export async function POST(request: Request) {
       );
     }
 
-    const db = getDb();
+    const db = await getDb();
     const normalizedHandle = identifier.startsWith("@") ? identifier : `@${identifier}`;
-    const user = db
-      .prepare(
-        `SELECT id, email, password_hash, name, handle, role, avatar_url, COALESCE(email_verified, 1) AS email_verified
-         FROM users
-         WHERE lower(email) = lower(?) OR lower(handle) = lower(?)`
-      )
-      .get(identifier, normalizedHandle) as
-      | {
-          id: string;
-          email: string;
-          password_hash: string;
-          name: string;
-          handle: string;
-          role: string;
-          avatar_url: string;
-          email_verified: number;
-        }
-      | undefined;
+    const user = await db.get<{
+      id: string;
+      email: string;
+      password_hash: string;
+      name: string;
+      handle: string;
+      role: string;
+      avatar_url: string;
+      email_verified: number;
+    }>(
+      `SELECT id, email, password_hash, name, handle, role, avatar_url, COALESCE(email_verified, 1) AS email_verified
+       FROM users
+       WHERE lower(email) = lower(?) OR lower(handle) = lower(?)`,
+      identifier,
+      normalizedHandle
+    );
 
     if (!user || !(await verifyPasswordAsync(password, user.password_hash))) {
       return NextResponse.json(
@@ -63,15 +61,16 @@ export async function POST(request: Request) {
       );
     }
 
-    const settings = db
-      .prepare("SELECT two_factor_otp FROM user_settings WHERE user_id = ?")
-      .get(user.id) as { two_factor_otp: number } | undefined;
+    const settings = await db.get<{ two_factor_otp: number }>(
+      "SELECT two_factor_otp FROM user_settings WHERE user_id = ?",
+      user.id
+    );
 
     const needsVerification =
-      user.email_verified === 0 || Boolean(settings?.two_factor_otp ?? 1);
+      Number(user.email_verified) === 0 || Boolean(settings?.two_factor_otp ?? 1);
 
     if (needsVerification) {
-      const purpose = user.email_verified === 0 ? "signup_verify" : "login_2fa";
+      const purpose = Number(user.email_verified) === 0 ? "signup_verify" : "login_2fa";
       const challenge = await issueVerificationChallenge(
         db,
         user.id,
@@ -94,7 +93,7 @@ export async function POST(request: Request) {
       });
     }
 
-    const token = createSessionToken(user.id);
+    const token = await createSessionToken(user.id);
     const res = NextResponse.json({
       ok: true,
       requiresVerification: false,

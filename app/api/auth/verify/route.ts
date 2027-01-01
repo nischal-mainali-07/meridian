@@ -44,12 +44,14 @@ export async function POST(request: Request) {
       );
     }
 
-    const db = getDb();
+    const db = await getDb();
 
     if (body.action === "resend") {
-      const existing = db
-        .prepare("SELECT user_id FROM auth_verifications WHERE id = ? AND purpose = ?")
-        .get(challengeId, purpose) as { user_id: string } | undefined;
+      const existing = await db.get<{ user_id: string }>(
+        "SELECT user_id FROM auth_verifications WHERE id = ? AND purpose = ?",
+        challengeId,
+        purpose
+      );
       if (!existing) {
         return NextResponse.json(
           { ok: false, message: "Verification session expired. Please sign in again." },
@@ -57,9 +59,10 @@ export async function POST(request: Request) {
         );
       }
 
-      const user = db
-        .prepare("SELECT id, email, handle FROM users WHERE id = ?")
-        .get(existing.user_id) as { id: string; email: string; handle: string } | undefined;
+      const user = await db.get<{ id: string; email: string; handle: string }>(
+        "SELECT id, email, handle FROM users WHERE id = ?",
+        existing.user_id
+      );
       if (!user) {
         return NextResponse.json({ ok: false, message: "Account not found." }, { status: 404 });
       }
@@ -79,7 +82,7 @@ export async function POST(request: Request) {
       });
     }
 
-    const result = verifyChallengeCode(db, challengeId, purpose, body.code ?? "");
+    const result = await verifyChallengeCode(db, challengeId, purpose, body.code ?? "");
     if (!result.ok) {
       return NextResponse.json(
         { ok: false, message: result.message },
@@ -87,28 +90,25 @@ export async function POST(request: Request) {
       );
     }
 
-    db.prepare("UPDATE users SET email_verified = 1 WHERE id = ?").run(result.userId);
+    await db.run("UPDATE users SET email_verified = 1 WHERE id = ?", result.userId);
 
-    const user = db
-      .prepare(
-        "SELECT id, email, name, handle, role, avatar_url FROM users WHERE id = ?"
-      )
-      .get(result.userId) as
-      | {
-          id: string;
-          email: string;
-          name: string;
-          handle: string;
-          role: string;
-          avatar_url: string;
-        }
-      | undefined;
+    const user = await db.get<{
+      id: string;
+      email: string;
+      name: string;
+      handle: string;
+      role: string;
+      avatar_url: string;
+    }>(
+      "SELECT id, email, name, handle, role, avatar_url FROM users WHERE id = ?",
+      result.userId
+    );
 
     if (!user) {
       return NextResponse.json({ ok: false, message: "Account not found." }, { status: 404 });
     }
 
-    const token = createSessionToken(user.id);
+    const token = await createSessionToken(user.id);
     const res = NextResponse.json({
       ok: true,
       user: {

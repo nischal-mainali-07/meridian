@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { DatabaseSync } from "node:sqlite";
 import { createTransport } from "nodemailer";
+import type { DbExecutor } from "./local-db";
 
 export type VerificationPurpose = "signup_verify" | "login_2fa" | "password_reset";
 
@@ -42,20 +42,41 @@ function getConfigValue(fileEnv: Record<string, string>, key: string): string {
   return fileEnv[key]?.trim() ?? "";
 }
 
-function getHmacSecret(db: DatabaseSync): string {
+function parseFromHeader(
+  customFrom: string,
+  fallbackEmail: string
+): { name: string; email: string } {
+  const match = customFrom.match(/^(?:"?([^"<]+)"?\s*)?<([^>]+)>$/);
+  if (match) {
+    return {
+      name: (match[1] ?? "Meridian").trim() || "Meridian",
+      email: match[2].trim(),
+    };
+  }
+  if (customFrom.includes("@")) {
+    return { name: "Meridian", email: customFrom.trim() };
+  }
+  return { name: "Meridian", email: fallbackEmail };
+}
+
+async function getHmacSecret(db: DbExecutor): Promise<string> {
   if (process.env.AUTH_PEPPER && process.env.AUTH_PEPPER.length >= 16) {
     return process.env.AUTH_PEPPER;
   }
-  const existing = db
-    .prepare("SELECT value FROM app_meta WHERE key = 'otp_hmac_secret'")
-    .get() as { value: string } | undefined;
+  const existing = await db.get<{ value: string }>(
+    "SELECT value FROM app_meta WHERE key = 'otp_hmac_secret'"
+  );
   if (existing?.value) return existing.value;
 
   const generated = crypto.randomBytes(32).toString("hex");
-  db.prepare(
-    "INSERT INTO app_meta (key, value) VALUES ('otp_hmac_secret', ?) ON CONFLICT(key) DO NOTHING"
-  ).run(generated);
-  return generated;
+  await db.run(
+    "INSERT INTO app_meta (key, value) VALUES ('otp_hmac_secret', ?) ON CONFLICT(key) DO NOTHING",
+    generated
+  );
+  const after = await db.get<{ value: string }>(
+    "SELECT value FROM app_meta WHERE key = 'otp_hmac_secret'"
+  );
+  return after?.value || generated;
 }
 
 function hashVerificationCode(
@@ -132,12 +153,77 @@ async function deliverRealOtpEmail(
       ? false
       : smtpPort === 465;
 
+  const brevoApiKey = getConfigValue(fileEnv, "BREVO_API_KEY");
   const resendApiKey = getConfigValue(fileEnv, "RESEND_API_KEY");
   const customFrom = getConfigValue(fileEnv, "EMAIL_FROM");
 
   const { subject, text, html } = buildOtpMessage(purpose, code);
 
-  // 1. Primary path: Real SMTP delivery via Nodemailer (Gmail App Password or any SMTP provider)
+  // 1. Brevo HTTPS API (Works on hosts like Render Free Tier that block outbound SMTP ports!)
+  if (brevoApiKey) {
+    const sender = parseFromHeader(customFrom, smtpUser || "noreply@meridian.app");
+    try {
+      const res = await fetch("https://api.brevo.com/v3/smtp/email", {
+        method: "POST",
+        headers: {
+          "api-key": brevoApiKey,
+          "Content-Type": "application/json",
+          accept: "application/json",
+        },
+        body: JSON.stringify({
+          sender,
+          to: [{ email }],
+          subject,
+          textContent: text,
+          htmlContent: html,
+        }),
+      });
+      if (res.ok) return { sent: true };
+      const errBody = await res.text().catch(() => "");
+      return {
+        sent: false,
+        reason: `Brevo email API error (${res.status}): ${errBody.slice(0, 120)}`,
+      };
+    } catch {
+      return {
+        sent: false,
+        reason: "Could not reach Brevo HTTPS email API.",
+      };
+    }
+  }
+
+  // 2. Resend HTTPS API (When RESEND_API_KEY is configured)
+  if (resendApiKey) {
+    try {
+      const res = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${resendApiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          from: customFrom || "Meridian <onboarding@resend.dev>",
+          to: [email],
+          subject,
+          text,
+          html,
+        }),
+      });
+      if (res.ok) return { sent: true };
+      const errBody = await res.text().catch(() => "");
+      return {
+        sent: false,
+        reason: `Email provider rejected OTP send (${res.status}). ${errBody.slice(0, 120)}`,
+      };
+    } catch {
+      return {
+        sent: false,
+        reason: "Could not reach Resend email service.",
+      };
+    }
+  }
+
+  // 3. Direct SMTP via Nodemailer (Gmail App Password / Brevo port 2525 / local SMTP)
   if (smtpUser && rawSmtpPass) {
     const normalizedPass = smtpHost.toLowerCase().includes("gmail")
       ? rawSmtpPass.replace(/\s+/g, "")
@@ -169,38 +255,7 @@ async function deliverRealOtpEmail(
       const detail = err instanceof Error ? err.message : "SMTP error";
       return {
         sent: false,
-        reason: `Could not deliver OTP email via ${smtpHost} (${detail}). Check SMTP_USER and your 16-character App Password in .env.local.`,
-      };
-    }
-  }
-
-  // 2. Secondary path: Resend HTTPS API (when RESEND_API_KEY is configured)
-  if (resendApiKey) {
-    try {
-      const res = await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${resendApiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          from: customFrom || "Meridian <onboarding@resend.dev>",
-          to: [email],
-          subject,
-          text,
-          html,
-        }),
-      });
-      if (res.ok) return { sent: true };
-      const errBody = await res.text().catch(() => "");
-      return {
-        sent: false,
-        reason: `Email provider rejected OTP send (${res.status}). ${errBody.slice(0, 120)}`,
-      };
-    } catch {
-      return {
-        sent: false,
-        reason: "Could not reach Resend email service. Check your internet connection.",
+        reason: `Could not deliver OTP email via ${smtpHost} (${detail}). Note: if your cloud host blocks SMTP port ${smtpPort}, set BREVO_API_KEY (HTTPS) or Brevo SMTP port 2525.`,
       };
     }
   }
@@ -208,12 +263,12 @@ async function deliverRealOtpEmail(
   return {
     sent: false,
     reason:
-      "Email OTP sender is not configured yet. Open .env.local and add your Gmail address (SMTP_USER) and 16-character Google App Password (SMTP_PASS) — works immediately on save without restarting.",
+      "Email OTP sender is not configured yet. Add SMTP_USER & SMTP_PASS (or BREVO_API_KEY) in .env.local / hosting environment.",
   };
 }
 
 export async function issueVerificationChallenge(
-  db: DatabaseSync,
+  db: DbExecutor,
   userId: string,
   email: string,
   purpose: VerificationPurpose
@@ -230,23 +285,32 @@ export async function issueVerificationChallenge(
     }
 > {
   const now = Date.now();
-  db.prepare(
-    "DELETE FROM auth_verifications WHERE expires_at < ? OR (user_id = ? AND purpose = ?)"
-  ).run(now, userId, purpose);
+  await db.run(
+    "DELETE FROM auth_verifications WHERE expires_at < ? OR (user_id = ? AND purpose = ?)",
+    now,
+    userId,
+    purpose
+  );
 
   const code = String(crypto.randomInt(100000, 1000000));
   const challengeId = `vrf-${crypto.randomUUID()}`;
-  const secret = getHmacSecret(db);
+  const secret = await getHmacSecret(db);
   const codeHash = hashVerificationCode(secret, userId, purpose, code);
 
-  db.prepare(
+  await db.run(
     `INSERT INTO auth_verifications (id, user_id, purpose, code_hash, attempts, expires_at, created_at)
-     VALUES (?, ?, ?, ?, 0, ?, ?)`
-  ).run(challengeId, userId, purpose, codeHash, now + CODE_TTL_MS, now);
+     VALUES (?, ?, ?, ?, 0, ?, ?)`,
+    challengeId,
+    userId,
+    purpose,
+    codeHash,
+    now + CODE_TTL_MS,
+    now
+  );
 
   const delivery = await deliverRealOtpEmail(email, purpose, code);
   if (!delivery.sent) {
-    db.prepare("DELETE FROM auth_verifications WHERE id = ?").run(challengeId);
+    await db.run("DELETE FROM auth_verifications WHERE id = ?", challengeId);
     return {
       ok: false,
       error: delivery.reason,
@@ -261,14 +325,15 @@ export async function issueVerificationChallenge(
   };
 }
 
-export function verifyChallengeCode(
-  db: DatabaseSync,
+export async function verifyChallengeCode(
+  db: DbExecutor,
   challengeId: string,
   purpose: VerificationPurpose,
   rawCode: string
-):
+): Promise<
   | { ok: true; userId: string }
-  | { ok: false; status: number; message: string } {
+  | { ok: false; status: number; message: string }
+> {
   const code = rawCode.trim();
   if (!/^\d{6}$/.test(code)) {
     return {
@@ -278,20 +343,18 @@ export function verifyChallengeCode(
     };
   }
 
-  const row = db
-    .prepare(
-      "SELECT id, user_id, purpose, code_hash, attempts, expires_at FROM auth_verifications WHERE id = ? AND purpose = ?"
-    )
-    .get(challengeId, purpose) as
-    | {
-        id: string;
-        user_id: string;
-        purpose: VerificationPurpose;
-        code_hash: string;
-        attempts: number;
-        expires_at: number;
-      }
-    | undefined;
+  const row = await db.get<{
+    id: string;
+    user_id: string;
+    purpose: VerificationPurpose;
+    code_hash: string;
+    attempts: number;
+    expires_at: number;
+  }>(
+    "SELECT id, user_id, purpose, code_hash, attempts, expires_at FROM auth_verifications WHERE id = ? AND purpose = ?",
+    challengeId,
+    purpose
+  );
 
   if (!row) {
     return {
@@ -301,8 +364,8 @@ export function verifyChallengeCode(
     };
   }
 
-  if (Date.now() > row.expires_at) {
-    db.prepare("DELETE FROM auth_verifications WHERE id = ?").run(challengeId);
+  if (Date.now() > Number(row.expires_at)) {
+    await db.run("DELETE FROM auth_verifications WHERE id = ?", challengeId);
     return {
       ok: false,
       status: 400,
@@ -310,8 +373,9 @@ export function verifyChallengeCode(
     };
   }
 
-  if (row.attempts >= MAX_ATTEMPTS) {
-    db.prepare("DELETE FROM auth_verifications WHERE id = ?").run(challengeId);
+  const currentAttempts = Number(row.attempts ?? 0);
+  if (currentAttempts >= MAX_ATTEMPTS) {
+    await db.run("DELETE FROM auth_verifications WHERE id = ?", challengeId);
     return {
       ok: false,
       status: 429,
@@ -319,7 +383,7 @@ export function verifyChallengeCode(
     };
   }
 
-  const secret = getHmacSecret(db);
+  const secret = await getHmacSecret(db);
   const expectedBuf = Buffer.from(row.code_hash, "hex");
   const actualBuf = Buffer.from(
     hashVerificationCode(secret, row.user_id, purpose, code),
@@ -331,16 +395,17 @@ export function verifyChallengeCode(
     crypto.timingSafeEqual(expectedBuf, actualBuf);
 
   if (!matches) {
-    const nextAttempts = row.attempts + 1;
+    const nextAttempts = currentAttempts + 1;
     if (nextAttempts >= MAX_ATTEMPTS) {
-      db.prepare("DELETE FROM auth_verifications WHERE id = ?").run(challengeId);
+      await db.run("DELETE FROM auth_verifications WHERE id = ?", challengeId);
       return {
         ok: false,
         status: 429,
         message: "Too many incorrect attempts. Request a new code.",
       };
     }
-    db.prepare("UPDATE auth_verifications SET attempts = ? WHERE id = ?").run(
+    await db.run(
+      "UPDATE auth_verifications SET attempts = ? WHERE id = ?",
       nextAttempts,
       challengeId
     );
@@ -353,6 +418,6 @@ export function verifyChallengeCode(
     };
   }
 
-  db.prepare("DELETE FROM auth_verifications WHERE id = ?").run(challengeId);
+  await db.run("DELETE FROM auth_verifications WHERE id = ?", challengeId);
   return { ok: true, userId: row.user_id };
 }

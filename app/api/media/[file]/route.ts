@@ -3,7 +3,12 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/services/database-auth/auth";
-import { canViewUserContent, getDb, UPLOAD_DIR } from "@/services/database-auth/local-db";
+import {
+  canViewUserContent,
+  getDb,
+  UPLOAD_DIR,
+  type DbExecutor,
+} from "@/services/database-auth/local-db";
 
 const MIME: Record<string, string> = {
   ".jpg": "image/jpeg",
@@ -23,35 +28,34 @@ const MIME: Record<string, string> = {
 const SAFE_FILE_RE =
   /^[a-f0-9-]+\.(jpg|jpeg|png|webp|heic|mp4|webm|mov|m4v|mkv|avi|ogv)$/i;
 
-function resolveMediaOwnerId(db: ReturnType<typeof getDb>, mediaUrl: string): {
+async function resolveMediaOwnerId(
+  db: DbExecutor,
+  mediaUrl: string
+): Promise<{
   ownerId: string | null;
   isReel: boolean;
-} {
-  const reelOwner = db
-    .prepare("SELECT owner_id FROM reels WHERE media_url = ? LIMIT 1")
-    .get(mediaUrl) as { owner_id: string } | undefined;
+}> {
+  const reelOwner = await db.get<{ owner_id: string }>(
+    "SELECT owner_id FROM reels WHERE media_url = ? LIMIT 1",
+    mediaUrl
+  );
   if (reelOwner) return { ownerId: reelOwner.owner_id, isReel: true };
 
-  const ownerRow = db
-    .prepare(
-      `SELECT id AS owner_id FROM users WHERE avatar_url = ?
-       UNION ALL SELECT owner_id FROM postcards WHERE image_url = ?
-       UNION ALL SELECT owner_id FROM highlights WHERE image_url = ?
-       UNION ALL SELECT owner_id FROM vision_photos WHERE image_url = ?
-       UNION ALL SELECT author_id AS owner_id FROM feed_posts WHERE image_url = ?
-       UNION ALL SELECT owner_id FROM stories WHERE image_url = ?
-       LIMIT 1`
-    )
-    .get(
-      mediaUrl,
-      mediaUrl,
-      mediaUrl,
-      mediaUrl,
-      mediaUrl,
-      mediaUrl
-    ) as
-    | { owner_id: string }
-    | undefined;
+  const ownerRow = await db.get<{ owner_id: string }>(
+    `SELECT id AS owner_id FROM users WHERE avatar_url = ?
+     UNION ALL SELECT owner_id FROM postcards WHERE image_url = ?
+     UNION ALL SELECT owner_id FROM highlights WHERE image_url = ?
+     UNION ALL SELECT owner_id FROM vision_photos WHERE image_url = ?
+     UNION ALL SELECT author_id AS owner_id FROM feed_posts WHERE image_url = ?
+     UNION ALL SELECT owner_id FROM stories WHERE image_url = ?
+     LIMIT 1`,
+    mediaUrl,
+    mediaUrl,
+    mediaUrl,
+    mediaUrl,
+    mediaUrl,
+    mediaUrl
+  );
 
   return { ownerId: ownerRow?.owner_id ?? null, isReel: false };
 }
@@ -67,15 +71,15 @@ export async function GET(
   }
 
   const session = await getSessionUser();
-  const db = getDb();
+  const db = await getDb();
   const mediaUrl = `/api/media/${safeName}`;
-  const { ownerId, isReel } = resolveMediaOwnerId(db, mediaUrl);
+  const { ownerId, isReel } = await resolveMediaOwnerId(db, mediaUrl);
 
   // Require login for non-embed media reads; always enforce private_profile visibility
   if (!session && !isReel) {
     return new NextResponse("Unauthorized", { status: 401 });
   }
-  if (ownerId && !canViewUserContent(db, session?.id ?? "", ownerId)) {
+  if (ownerId && !(await canViewUserContent(db, session?.id ?? "", ownerId))) {
     return new NextResponse("Forbidden", { status: 403 });
   }
 

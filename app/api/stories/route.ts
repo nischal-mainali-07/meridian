@@ -1,7 +1,11 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { getSessionUser, isCrossOriginWrite } from "@/services/database-auth/auth";
-import { cleanupOrphanedMediaFile, getDb } from "@/services/database-auth/local-db";
+import {
+  cleanupOrphanedMediaFile,
+  getDb,
+  type AppDb,
+} from "@/services/database-auth/local-db";
 import { checkRateLimit } from "@/services/database-auth/rate-limit";
 import { sanitizeImageUrl, sanitizeText } from "@/shared/utils/security";
 
@@ -16,17 +20,18 @@ function sanitizeStoryMediaUrl(value: string): string {
   return sanitizeImageUrl(trimmed);
 }
 
-function purgeExpiredStories(db: ReturnType<typeof getDb>, now: number) {
+async function purgeExpiredStories(db: AppDb, now: number): Promise<void> {
   if (now - lastStoryPurgeAt < 60_000) return;
   lastStoryPurgeAt = now;
-  const expired = db
-    .prepare("SELECT id, image_url FROM stories WHERE expires_at <= ?")
-    .all(now) as Array<{ id: string; image_url: string }>;
+  const expired = await db.all<{ id: string; image_url: string }>(
+    "SELECT id, image_url FROM stories WHERE expires_at <= ?",
+    now
+  );
   if (expired.length === 0) return;
 
-  db.prepare("DELETE FROM stories WHERE expires_at <= ?").run(now);
+  await db.run("DELETE FROM stories WHERE expires_at <= ?", now);
   for (const s of expired) {
-    cleanupOrphanedMediaFile(db, s.image_url);
+    await cleanupOrphanedMediaFile(db, s.image_url);
   }
 }
 
@@ -36,35 +41,12 @@ export async function GET() {
     return NextResponse.json({ ok: false, stories: [] }, { status: 401 });
   }
 
-  const db = getDb();
+  const db = await getDb();
   const now = Date.now();
-  purgeExpiredStories(db, now);
+  await purgeExpiredStories(db, now);
 
   const uid = session.id;
-  const rows = db
-    .prepare(
-      `SELECT s.id, s.image_url AS imageUrl, COALESCE(s.media_kind, 'image') AS mediaKind,
-              s.caption, s.created_at AS createdAt, s.expires_at AS expiresAt,
-              u.id AS userId, u.name, u.handle, u.avatar_url AS avatarUrl
-       FROM stories s
-       JOIN users u ON u.id = s.owner_id
-       LEFT JOIN user_settings us ON us.user_id = s.owner_id
-       WHERE s.expires_at > ?
-         AND NOT EXISTS (
-           SELECT 1 FROM blocked_users bu
-           WHERE (bu.blocker_id = ? AND bu.blocked_id = s.owner_id)
-              OR (bu.blocker_id = s.owner_id AND bu.blocked_id = ?)
-         )
-         AND (
-           s.owner_id = ?
-           OR COALESCE(us.private_profile, 0) = 0
-           OR EXISTS (
-             SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = s.owner_id
-           )
-         )
-       ORDER BY CASE WHEN s.owner_id = ? THEN 0 ELSE 1 END, s.created_at ASC`
-    )
-    .all(now, uid, uid, uid, uid, uid) as Array<{
+  const rows = await db.all<{
     id: string;
     imageUrl: string;
     mediaKind: "image" | "video";
@@ -75,7 +57,34 @@ export async function GET() {
     name: string;
     handle: string;
     avatarUrl: string;
-  }>;
+  }>(
+    `SELECT s.id, s.image_url AS imageUrl, COALESCE(s.media_kind, 'image') AS mediaKind,
+            s.caption, s.created_at AS createdAt, s.expires_at AS expiresAt,
+            u.id AS userId, u.name, u.handle, u.avatar_url AS avatarUrl
+     FROM stories s
+     JOIN users u ON u.id = s.owner_id
+     LEFT JOIN user_settings us ON us.user_id = s.owner_id
+     WHERE s.expires_at > ?
+       AND NOT EXISTS (
+         SELECT 1 FROM blocked_users bu
+         WHERE (bu.blocker_id = ? AND bu.blocked_id = s.owner_id)
+            OR (bu.blocker_id = s.owner_id AND bu.blocked_id = ?)
+       )
+       AND (
+         s.owner_id = ?
+         OR COALESCE(us.private_profile, 0) = 0
+         OR EXISTS (
+           SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = s.owner_id
+         )
+       )
+     ORDER BY CASE WHEN s.owner_id = ? THEN 0 ELSE 1 END, s.created_at ASC`,
+    now,
+    uid,
+    uid,
+    uid,
+    uid,
+    uid
+  );
 
   const byUser = new Map<
     string,
@@ -110,8 +119,8 @@ export async function GET() {
       imageUrl: r.imageUrl,
       mediaKind: r.mediaKind === "video" ? "video" : "image",
       caption: r.caption,
-      createdAt: r.createdAt,
-      expiresAt: r.expiresAt,
+      createdAt: Number(r.createdAt),
+      expiresAt: Number(r.expiresAt),
     });
   }
 
@@ -150,12 +159,11 @@ export async function POST(request: Request) {
       );
     }
     const mediaKind = body.mediaKind === "video" ? "video" : "image";
-    const db = getDb();
+    const db = await getDb();
     const id = `st-${crypto.randomUUID()}`;
     const now = Date.now();
-    db.prepare(
-      "INSERT INTO stories (id, owner_id, image_url, media_kind, caption, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
-    ).run(
+    await db.run(
+      "INSERT INTO stories (id, owner_id, image_url, media_kind, caption, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
       id,
       session.id,
       mediaUrl,
@@ -184,13 +192,15 @@ export async function DELETE(request: Request) {
   const id = searchParams.get("id");
   if (!id) return NextResponse.json({ ok: false }, { status: 400 });
 
-  const db = getDb();
-  const story = db
-    .prepare("SELECT image_url FROM stories WHERE id = ? AND owner_id = ?")
-    .get(id, session.id) as { image_url: string } | undefined;
+  const db = await getDb();
+  const story = await db.get<{ image_url: string }>(
+    "SELECT image_url FROM stories WHERE id = ? AND owner_id = ?",
+    id,
+    session.id
+  );
   if (!story) return NextResponse.json({ ok: false }, { status: 404 });
 
-  db.prepare("DELETE FROM stories WHERE id = ? AND owner_id = ?").run(id, session.id);
-  cleanupOrphanedMediaFile(db, story.image_url);
+  await db.run("DELETE FROM stories WHERE id = ? AND owner_id = ?", id, session.id);
+  await cleanupOrphanedMediaFile(db, story.image_url);
   return NextResponse.json({ ok: true });
 }

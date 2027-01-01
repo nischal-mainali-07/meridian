@@ -4,7 +4,7 @@ import {
   createSessionToken,
   isCrossOriginWrite,
 } from "@/services/database-auth/auth";
-import { getDb, hashPasswordAsync, runInTransaction } from "@/services/database-auth/local-db";
+import { getDb, hashPasswordAsync } from "@/services/database-auth/local-db";
 import { checkRateLimit } from "@/services/database-auth/rate-limit";
 import {
   issueVerificationChallenge,
@@ -32,7 +32,7 @@ export async function POST(request: Request) {
       newPassword?: string;
     };
 
-    const db = getDb();
+    const db = await getDb();
 
     if (body.action === "request") {
       const raw = (body.identifier ?? "").trim().toLowerCase();
@@ -44,11 +44,11 @@ export async function POST(request: Request) {
       }
 
       const asHandle = raw.startsWith("@") ? raw : `@${raw}`;
-      const user = db
-        .prepare(
-          "SELECT id, email, handle FROM users WHERE lower(email) = lower(?) OR lower(handle) = lower(?)"
-        )
-        .get(raw, asHandle) as { id: string; email: string; handle: string } | undefined;
+      const user = await db.get<{ id: string; email: string; handle: string }>(
+        "SELECT id, email, handle FROM users WHERE lower(email) = lower(?) OR lower(handle) = lower(?)",
+        raw,
+        asHandle
+      );
 
       if (!user) {
         return NextResponse.json(
@@ -95,7 +95,7 @@ export async function POST(request: Request) {
         );
       }
 
-      const verified = verifyChallengeCode(
+      const verified = await verifyChallengeCode(
         db,
         challengeId,
         "password_reset",
@@ -109,32 +109,34 @@ export async function POST(request: Request) {
       }
 
       const passwordHash = await hashPasswordAsync(newPassword);
-      runInTransaction(db, () => {
-        db.prepare(
-          "UPDATE users SET password_hash = ?, email_verified = 1 WHERE id = ?"
-        ).run(passwordHash, verified.userId);
-        // Revoke all previous active sessions upon password change
-        db.prepare("DELETE FROM sessions WHERE user_id = ?").run(verified.userId);
-      });
+      await db.batch([
+        {
+          sql: "UPDATE users SET password_hash = ?, email_verified = 1 WHERE id = ?",
+          args: [passwordHash, verified.userId],
+        },
+        {
+          sql: "DELETE FROM sessions WHERE user_id = ?",
+          args: [verified.userId],
+        },
+      ]);
 
-      const user = db
-        .prepare("SELECT id, email, name, handle, role, avatar_url FROM users WHERE id = ?")
-        .get(verified.userId) as
-        | {
-            id: string;
-            email: string;
-            name: string;
-            handle: string;
-            role: string;
-            avatar_url: string;
-          }
-        | undefined;
+      const user = await db.get<{
+        id: string;
+        email: string;
+        name: string;
+        handle: string;
+        role: string;
+        avatar_url: string;
+      }>(
+        "SELECT id, email, name, handle, role, avatar_url FROM users WHERE id = ?",
+        verified.userId
+      );
 
       if (!user) {
         return NextResponse.json({ ok: false, message: "Account not found." }, { status: 404 });
       }
 
-      const token = createSessionToken(user.id);
+      const token = await createSessionToken(user.id);
       const res = NextResponse.json({
         ok: true,
         handle: user.handle,

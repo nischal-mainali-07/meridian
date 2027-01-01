@@ -8,30 +8,27 @@ export default async function ReelEmbedPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = await params;
-  const db = getDb();
+  const db = await getDb();
 
-  const reel = db
-    .prepare(
-      `SELECT r.id, r.owner_id, r.author_handle, r.author_avatar, r.media_url, r.media_kind,
-              r.caption, r.location, r.duration_sec, u.avatar_url AS live_avatar
-       FROM reels r
-       LEFT JOIN users u ON u.id = r.owner_id
-       WHERE r.id = ?`
-    )
-    .get(id) as
-    | {
-        id: string;
-        owner_id: string;
-        author_handle: string;
-        author_avatar: string;
-        live_avatar: string | null;
-        media_url: string;
-        media_kind: string;
-        caption: string;
-        location: string;
-        duration_sec: number;
-      }
-    | undefined;
+  const reel = await db.get<{
+    id: string;
+    owner_id: string;
+    author_handle: string;
+    author_avatar: string;
+    live_avatar: string | null;
+    media_url: string;
+    media_kind: string;
+    caption: string;
+    location: string;
+    duration_sec: number;
+  }>(
+    `SELECT r.id, r.owner_id, r.author_handle, r.author_avatar, r.media_url, r.media_kind,
+            r.caption, r.location, r.duration_sec, u.avatar_url AS live_avatar
+     FROM reels r
+     LEFT JOIN users u ON u.id = r.owner_id
+     WHERE r.id = ?`,
+    id
+  );
 
   if (!reel) {
     return (
@@ -41,7 +38,7 @@ export default async function ReelEmbedPage({
     );
   }
 
-  const isPublic = canViewUserContent(db, "", reel.owner_id);
+  const isPublic = await canViewUserContent(db, "", reel.owner_id);
   if (!isPublic) {
     return (
       <div className="flex h-screen w-full flex-col items-center justify-center gap-2 bg-[#0c0d10] p-6 text-center">

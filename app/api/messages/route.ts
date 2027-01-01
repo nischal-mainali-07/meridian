@@ -5,7 +5,8 @@ import {
   createNotification,
   getDb,
   isBlockedBetween,
-  runInTransaction,
+  type AppDb,
+  type DbExecutor,
 } from "@/services/database-auth/local-db";
 import { checkRateLimit } from "@/services/database-auth/rate-limit";
 import { sanitizeText } from "@/shared/utils/security";
@@ -16,6 +17,7 @@ interface ChannelRow {
   name: string;
   subtitle: string;
   members: number;
+  live_members?: number;
   pinned_message: string;
   request_status: string;
   requester_id: string;
@@ -25,46 +27,57 @@ interface ChannelRow {
 
 const MAX_MESSAGES_PER_CHANNEL = 100;
 
-function isMutualFollow(db: ReturnType<typeof getDb>, userA: string, userB: string): boolean {
+async function isMutualFollow(
+  db: DbExecutor,
+  userA: string,
+  userB: string
+): Promise<boolean> {
   if (!userA || !userB || userA === userB) return false;
-  const ab = Boolean(
-    db.prepare("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?").get(userA, userB)
-  );
-  if (!ab) return false;
-  return Boolean(
-    db.prepare("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?").get(userB, userA)
-  );
+  const [ab, ba] = await Promise.all([
+    db.get(
+      "SELECT 1 AS hit FROM follows WHERE follower_id = ? AND following_id = ?",
+      userA,
+      userB
+    ),
+    db.get(
+      "SELECT 1 AS hit FROM follows WHERE follower_id = ? AND following_id = ?",
+      userB,
+      userA
+    ),
+  ]);
+  return Boolean(ab && ba);
 }
 
-function isChannelParticipant(
-  db: ReturnType<typeof getDb>,
+async function isChannelParticipant(
+  db: DbExecutor,
   ch: ChannelRow,
   userId: string
-): boolean {
+): Promise<boolean> {
   if (ch.kind === "community") {
     return Boolean(
-      db
-        .prepare("SELECT 1 FROM channel_members WHERE channel_id = ? AND user_id = ?")
-        .get(ch.id, userId)
+      await db.get(
+        "SELECT 1 AS hit FROM channel_members WHERE channel_id = ? AND user_id = ?",
+        ch.id,
+        userId
+      )
     );
   }
   return ch.peer_a_id === userId || ch.peer_b_id === userId;
 }
 
-function checkDmPolicy(
-  db: ReturnType<typeof getDb>,
+async function checkDmPolicy(
+  db: DbExecutor,
   senderId: string,
   peerId: string,
   peerHandle: string
-): { allowed: true } | { allowed: false; message: string } {
-  const peerSettings = db
-    .prepare(
-      "SELECT COALESCE(allow_messages, 'everyone') AS allow_messages FROM user_settings WHERE user_id = ?"
-    )
-    .get(peerId) as { allow_messages: string } | undefined;
+): Promise<{ allowed: true } | { allowed: false; message: string }> {
+  const peerSettings = await db.get<{ allow_messages: string }>(
+    "SELECT COALESCE(allow_messages, 'everyone') AS allow_messages FROM user_settings WHERE user_id = ?",
+    peerId
+  );
   const dmPolicy = peerSettings?.allow_messages ?? "everyone";
 
-  if (dmPolicy === "mutuals" && !isMutualFollow(db, senderId, peerId)) {
+  if (dmPolicy === "mutuals" && !(await isMutualFollow(db, senderId, peerId))) {
     return {
       allowed: false,
       message: `${peerHandle} only accepts messages from mutual followers.`,
@@ -72,9 +85,11 @@ function checkDmPolicy(
   }
   if (dmPolicy === "followers") {
     const iFollowPeer = Boolean(
-      db
-        .prepare("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?")
-        .get(senderId, peerId)
+      await db.get(
+        "SELECT 1 AS hit FROM follows WHERE follower_id = ? AND following_id = ?",
+        senderId,
+        peerId
+      )
     );
     if (!iFollowPeer) {
       return {
@@ -86,44 +101,49 @@ function checkDmPolicy(
   return { allowed: true };
 }
 
-function getOrCreateDmChannel(
-  db: ReturnType<typeof getDb>,
+async function getOrCreateDmChannel(
+  db: AppDb,
   senderId: string,
   peer: { id: string; name: string; handle: string },
   now: number
-): string {
-  const existing = db
-    .prepare(
-      `SELECT id FROM channels
-       WHERE kind = 'dm' AND ((peer_a_id = ? AND peer_b_id = ?) OR (peer_a_id = ? AND peer_b_id = ?))
-       LIMIT 1`
-    )
-    .get(senderId, peer.id, peer.id, senderId) as { id: string } | undefined;
+): Promise<string> {
+  const existing = await db.get<{ id: string }>(
+    `SELECT id FROM channels
+     WHERE kind = 'dm' AND ((peer_a_id = ? AND peer_b_id = ?) OR (peer_a_id = ? AND peer_b_id = ?))
+     LIMIT 1`,
+    senderId,
+    peer.id,
+    peer.id,
+    senderId
+  );
 
   if (existing) return existing.id;
 
-  const isMutual = isMutualFollow(db, senderId, peer.id);
+  const isMutual = await isMutualFollow(db, senderId, peer.id);
   const id = `dm-${crypto.randomUUID()}`;
-  runInTransaction(db, () => {
-    db.prepare(
-      `INSERT INTO channels (id, kind, name, subtitle, members, pinned_message, request_status, requester_id, peer_a_id, peer_b_id)
-       VALUES (?, 'dm', ?, ?, 2, '', ?, ?, ?, ?)`
-    ).run(
-      id,
-      peer.name,
-      peer.handle,
-      isMutual ? "accepted" : "pending",
-      isMutual ? "" : senderId,
-      senderId,
-      peer.id
-    );
-    db.prepare(
-      "INSERT OR IGNORE INTO channel_members (channel_id, user_id, joined_at) VALUES (?, ?, ?)"
-    ).run(id, senderId, now);
-    db.prepare(
-      "INSERT OR IGNORE INTO channel_members (channel_id, user_id, joined_at) VALUES (?, ?, ?)"
-    ).run(id, peer.id, now);
-  });
+  await db.batch([
+    {
+      sql: `INSERT INTO channels (id, kind, name, subtitle, members, pinned_message, request_status, requester_id, peer_a_id, peer_b_id)
+            VALUES (?, 'dm', ?, ?, 2, '', ?, ?, ?, ?)`,
+      args: [
+        id,
+        peer.name,
+        peer.handle,
+        isMutual ? "accepted" : "pending",
+        isMutual ? "" : senderId,
+        senderId,
+        peer.id,
+      ],
+    },
+    {
+      sql: "INSERT OR IGNORE INTO channel_members (channel_id, user_id, joined_at) VALUES (?, ?, ?)",
+      args: [id, senderId, now],
+    },
+    {
+      sql: "INSERT OR IGNORE INTO channel_members (channel_id, user_id, joined_at) VALUES (?, ?, ?)",
+      args: [id, peer.id, now],
+    },
+  ]);
 
   return id;
 }
@@ -134,31 +154,49 @@ export async function GET() {
     return NextResponse.json({ ok: false, channels: [] }, { status: 401 });
   }
 
-  const db = getDb();
+  const db = await getDb();
   const myId = session.id;
 
-  const candidateChannels = db
-    .prepare(
-      `SELECT * FROM channels
-       WHERE (kind = 'community' AND EXISTS (
-         SELECT 1 FROM channel_members cm WHERE cm.channel_id = channels.id AND cm.user_id = ?
-       ))
-       OR (kind = 'dm' AND (peer_a_id = ? OR peer_b_id = ?))
-       ORDER BY CASE WHEN kind = 'dm' THEN 0 ELSE 1 END, rowid DESC
-       LIMIT 80`
-    )
-    .all(myId, myId, myId) as unknown as ChannelRow[];
+  const candidateChannels = await db.all<ChannelRow>(
+    `SELECT channels.*,
+            (SELECT COUNT(*) FROM channel_members cm WHERE cm.channel_id = channels.id) AS live_members
+     FROM channels
+     WHERE (kind = 'community' AND EXISTS (
+       SELECT 1 FROM channel_members cm WHERE cm.channel_id = channels.id AND cm.user_id = ?
+     ))
+     OR (kind = 'dm' AND (peer_a_id = ? OR peer_b_id = ?))
+     ORDER BY CASE WHEN kind = 'dm' THEN 0 ELSE 1 END, rowid DESC
+     LIMIT 80`,
+    myId,
+    myId,
+    myId
+  );
 
   if (candidateChannels.length === 0) {
     return NextResponse.json({ ok: true, channels: [] });
   }
 
   const channelIds = candidateChannels.map((c) => c.id);
-  const placeholders = channelIds.map(() => "?").join(",");
+  const channelPlaceholders = channelIds.map(() => "?").join(",");
 
-  // Bound per-channel payload using SQLite window function so 1,000-user channels never OOM
-  const messages = db
-    .prepare(
+  const peerIdSet = new Set<string>();
+  for (const ch of candidateChannels) {
+    if (ch.kind === "dm") {
+      const pid = ch.peer_a_id === myId ? ch.peer_b_id : ch.peer_a_id;
+      if (pid) peerIdSet.add(pid);
+    }
+  }
+  const peerIds = Array.from(peerIdSet);
+  const peerPlaceholders = peerIds.map(() => "?").join(",");
+
+  const [messages, peers, blockedRows, mutualRows] = await Promise.all([
+    db.all<{
+      id: string;
+      channel_id: string;
+      sender: string;
+      text: string;
+      createdAt: number;
+    }>(
       `SELECT id, channel_id, sender, text, createdAt
        FROM (
          SELECT id,
@@ -168,18 +206,41 @@ export async function GET() {
                 created_at AS createdAt,
                 ROW_NUMBER() OVER (PARTITION BY channel_id ORDER BY created_at DESC) AS rn
          FROM messages
-         WHERE channel_id IN (${placeholders})
+         WHERE channel_id IN (${channelPlaceholders})
        )
        WHERE rn <= ?
-       ORDER BY createdAt ASC`
-    )
-    .all(...channelIds, MAX_MESSAGES_PER_CHANNEL) as Array<{
-    id: string;
-    channel_id: string;
-    sender: string;
-    text: string;
-    createdAt: number;
-  }>;
+       ORDER BY createdAt ASC`,
+      ...channelIds,
+      MAX_MESSAGES_PER_CHANNEL
+    ),
+    peerIds.length > 0
+      ? db.all<{ id: string; name: string; handle: string; avatarUrl: string }>(
+          `SELECT id, name, handle, avatar_url AS avatarUrl FROM users WHERE id IN (${peerPlaceholders})`,
+          ...peerIds
+        )
+      : Promise.resolve([]),
+    peerIds.length > 0
+      ? db.all<{ blocker_id: string; blocked_id: string }>(
+          `SELECT blocker_id, blocked_id FROM blocked_users
+           WHERE (blocker_id = ? AND blocked_id IN (${peerPlaceholders}))
+              OR (blocked_id = ? AND blocker_id IN (${peerPlaceholders}))`,
+          myId,
+          ...peerIds,
+          myId,
+          ...peerIds
+        )
+      : Promise.resolve([]),
+    peerIds.length > 0
+      ? db.all<{ peer_id: string }>(
+          `SELECT f1.following_id AS peer_id
+           FROM follows f1
+           JOIN follows f2 ON f2.follower_id = f1.following_id AND f2.following_id = f1.follower_id
+           WHERE f1.follower_id = ? AND f1.following_id IN (${peerPlaceholders})`,
+          myId,
+          ...peerIds
+        )
+      : Promise.resolve([]),
+  ]);
 
   const msgsByChannel = new Map<
     string,
@@ -187,12 +248,13 @@ export async function GET() {
   >();
   for (const m of messages) {
     const list = msgsByChannel.get(m.channel_id) ?? [];
+    const ts = Number(m.createdAt);
     list.push({
       id: m.id,
       sender: m.sender,
       text: m.text,
-      createdAt: m.createdAt,
-      time: new Date(m.createdAt).toLocaleTimeString([], {
+      createdAt: ts,
+      time: new Date(ts).toLocaleTimeString([], {
         hour: "2-digit",
         minute: "2-digit",
       }),
@@ -200,12 +262,12 @@ export async function GET() {
     msgsByChannel.set(m.channel_id, list);
   }
 
-  const peerStmt = db.prepare(
-    "SELECT id, name, handle, avatar_url AS avatarUrl FROM users WHERE id = ?"
-  );
-  const countMembersStmt = db.prepare(
-    "SELECT COUNT(*) as c FROM channel_members WHERE channel_id = ?"
-  );
+  const peerById = new Map(peers.map((p) => [p.id, p]));
+  const blockedPeerIds = new Set<string>();
+  for (const b of blockedRows) {
+    blockedPeerIds.add(b.blocker_id === myId ? b.blocked_id : b.blocker_id);
+  }
+  const mutualPeerIds = new Set(mutualRows.map((r) => r.peer_id));
 
   const formatted: Array<Record<string, unknown>> = [];
 
@@ -215,13 +277,12 @@ export async function GET() {
     const chMsgs = msgsByChannel.get(id) ?? [];
 
     if (kind === "community") {
-      const memberCount = (countMembersStmt.get(id) as { c: number }).c;
       formatted.push({
         id,
         kind,
         name: ch.name,
         subtitle: ch.subtitle ?? "",
-        members: memberCount,
+        members: Number(ch.live_members ?? ch.members ?? 1),
         pinnedMessage: ch.pinned_message ?? "",
         isOwner: ch.requester_id === myId,
         peerAvatarUrl: null,
@@ -237,19 +298,14 @@ export async function GET() {
     }
 
     const peerId = ch.peer_a_id === myId ? ch.peer_b_id : ch.peer_a_id;
-    if (peerId && isBlockedBetween(db, myId, peerId)) {
+    if (peerId && blockedPeerIds.has(peerId)) {
       continue;
     }
 
-    const peer = peerId
-      ? (peerStmt.get(peerId) as
-          | { id: string; name: string; handle: string; avatarUrl: string }
-          | undefined)
-      : undefined;
-
+    const peer = peerId ? peerById.get(peerId) : undefined;
     if (!peer) continue;
 
-    const isMutual = isMutualFollow(db, myId, peer.id);
+    const isMutual = mutualPeerIds.has(peer.id);
     const hasHistory = chMsgs.length > 0;
     const isAccepted = ch.request_status === "accepted" || isMutual;
     const requesterId = ch.requester_id ?? "";
@@ -296,7 +352,7 @@ export async function POST(request: Request) {
     );
   }
 
-  const db = getDb();
+  const db = await getDb();
 
   try {
     const body = (await request.json()) as {
@@ -318,9 +374,10 @@ export async function POST(request: Request) {
     };
 
     if (body.action === "acceptRequest" && body.channelId) {
-      const ch = db
-        .prepare("SELECT * FROM channels WHERE id = ?")
-        .get(body.channelId) as unknown as ChannelRow | undefined;
+      const ch = await db.get<ChannelRow>(
+        "SELECT * FROM channels WHERE id = ?",
+        body.channelId
+      );
       if (!ch || ch.kind !== "dm") {
         return NextResponse.json({ ok: false, message: "Request not found." }, { status: 404 });
       }
@@ -333,19 +390,21 @@ export async function POST(request: Request) {
         );
       }
 
-      db.prepare("UPDATE channels SET request_status = 'accepted' WHERE id = ?").run(
+      await db.run(
+        "UPDATE channels SET request_status = 'accepted' WHERE id = ?",
         body.channelId
       );
       return NextResponse.json({ ok: true, accepted: true });
     }
 
     if (body.action === "deleteChannel" && body.channelId) {
-      const ch = db
-        .prepare("SELECT * FROM channels WHERE id = ?")
-        .get(body.channelId) as unknown as ChannelRow | undefined;
+      const ch = await db.get<ChannelRow>(
+        "SELECT * FROM channels WHERE id = ?",
+        body.channelId
+      );
       if (!ch) return NextResponse.json({ ok: false }, { status: 404 });
 
-      if (!isChannelParticipant(db, ch, session.id)) {
+      if (!(await isChannelParticipant(db, ch, session.id))) {
         return NextResponse.json(
           { ok: false, message: "Forbidden: you are not a participant in this conversation." },
           { status: 403 }
@@ -353,81 +412,93 @@ export async function POST(request: Request) {
       }
 
       if (ch.kind === "community") {
-        const memberCount = (
-          db
-            .prepare("SELECT COUNT(*) as c FROM channel_members WHERE channel_id = ?")
-            .get(ch.id) as { c: number }
-        ).c;
+        const countRow = await db.get<{ c: number }>(
+          "SELECT COUNT(*) AS c FROM channel_members WHERE channel_id = ?",
+          ch.id
+        );
+        const memberCount = Number(countRow?.c ?? 0);
 
         if (ch.requester_id && ch.requester_id !== session.id && memberCount > 1) {
-          db.prepare("DELETE FROM channel_members WHERE channel_id = ? AND user_id = ?").run(
-            ch.id,
-            session.id
-          );
-          db.prepare("UPDATE channels SET members = ? WHERE id = ?").run(
-            Math.max(1, memberCount - 1),
-            ch.id
-          );
+          await db.batch([
+            {
+              sql: "DELETE FROM channel_members WHERE channel_id = ? AND user_id = ?",
+              args: [ch.id, session.id],
+            },
+            {
+              sql: "UPDATE channels SET members = ? WHERE id = ?",
+              args: [Math.max(1, memberCount - 1), ch.id],
+            },
+          ]);
           return NextResponse.json({ ok: true, left: true });
         }
       }
 
-      runInTransaction(db, () => {
-        db.prepare("DELETE FROM messages WHERE channel_id = ?").run(ch.id);
-        db.prepare("DELETE FROM channel_members WHERE channel_id = ?").run(ch.id);
-        db.prepare("DELETE FROM channels WHERE id = ?").run(ch.id);
-      });
+      await db.batch([
+        { sql: "DELETE FROM messages WHERE channel_id = ?", args: [ch.id] },
+        { sql: "DELETE FROM channel_members WHERE channel_id = ?", args: [ch.id] },
+        { sql: "DELETE FROM channels WHERE id = ?", args: [ch.id] },
+      ]);
       return NextResponse.json({ ok: true, deleted: true });
     }
 
     if (body.action === "addMemberToCommunity" && body.channelId && body.targetUserId) {
-      const ch = db
-        .prepare("SELECT * FROM channels WHERE id = ?")
-        .get(body.channelId) as unknown as ChannelRow | undefined;
+      const ch = await db.get<ChannelRow>(
+        "SELECT * FROM channels WHERE id = ?",
+        body.channelId
+      );
       if (!ch || ch.kind !== "community") {
         return NextResponse.json({ ok: false, message: "Community not found." }, { status: 404 });
       }
-      if (!isChannelParticipant(db, ch, session.id)) {
+      if (!(await isChannelParticipant(db, ch, session.id))) {
         return NextResponse.json(
           { ok: false, message: "Only community members can add people." },
           { status: 403 }
         );
       }
-      if (isBlockedBetween(db, session.id, body.targetUserId)) {
+      if (await isBlockedBetween(db, session.id, body.targetUserId)) {
         return NextResponse.json(
           { ok: false, message: "Cannot add this account to the community." },
           { status: 403 }
         );
       }
 
-      const targetUser = db
-        .prepare("SELECT id, handle FROM users WHERE id = ?")
-        .get(body.targetUserId) as { id: string; handle: string } | undefined;
+      const targetUser = await db.get<{ id: string; handle: string }>(
+        "SELECT id, handle FROM users WHERE id = ?",
+        body.targetUserId
+      );
       if (!targetUser) {
         return NextResponse.json({ ok: false, message: "User not found." }, { status: 404 });
       }
 
-      const policy = checkDmPolicy(db, session.id, targetUser.id, targetUser.handle);
+      const policy = await checkDmPolicy(db, session.id, targetUser.id, targetUser.handle);
       if (!policy.allowed) {
         return NextResponse.json({ ok: false, message: policy.message }, { status: 403 });
       }
 
-      const alreadyMember = db
-        .prepare("SELECT 1 FROM channel_members WHERE channel_id = ? AND user_id = ?")
-        .get(body.channelId, body.targetUserId);
+      const alreadyMember = await db.get(
+        "SELECT 1 AS hit FROM channel_members WHERE channel_id = ? AND user_id = ?",
+        body.channelId,
+        body.targetUserId
+      );
 
       if (!alreadyMember) {
-        db.prepare(
-          "INSERT INTO channel_members (channel_id, user_id, joined_at) VALUES (?, ?, ?)"
-        ).run(body.channelId, body.targetUserId, Date.now());
-        const count = (
-          db
-            .prepare("SELECT COUNT(*) as c FROM channel_members WHERE channel_id = ?")
-            .get(body.channelId) as { c: number }
-        ).c;
-        db.prepare("UPDATE channels SET members = ? WHERE id = ?").run(count, body.channelId);
+        await db.run(
+          "INSERT INTO channel_members (channel_id, user_id, joined_at) VALUES (?, ?, ?)",
+          body.channelId,
+          body.targetUserId,
+          Date.now()
+        );
+        const countRow = await db.get<{ c: number }>(
+          "SELECT COUNT(*) AS c FROM channel_members WHERE channel_id = ?",
+          body.channelId
+        );
+        await db.run(
+          "UPDATE channels SET members = ? WHERE id = ?",
+          Number(countRow?.c ?? 1),
+          body.channelId
+        );
 
-        createNotification(
+        await createNotification(
           db,
           body.targetUserId,
           session.id,
@@ -441,14 +512,16 @@ export async function POST(request: Request) {
     }
 
     if (body.action === "updatePinnedMessage" && body.channelId) {
-      const ch = db
-        .prepare("SELECT * FROM channels WHERE id = ?")
-        .get(body.channelId) as unknown as ChannelRow | undefined;
-      if (!ch || !isChannelParticipant(db, ch, session.id)) {
+      const ch = await db.get<ChannelRow>(
+        "SELECT * FROM channels WHERE id = ?",
+        body.channelId
+      );
+      if (!ch || !(await isChannelParticipant(db, ch, session.id))) {
         return NextResponse.json({ ok: false }, { status: 403 });
       }
       const pinned = sanitizeText(body.pinnedMessage ?? "", 160);
-      db.prepare("UPDATE channels SET pinned_message = ? WHERE id = ?").run(
+      await db.run(
+        "UPDATE channels SET pinned_message = ? WHERE id = ?",
         pinned,
         body.channelId
       );
@@ -467,42 +540,54 @@ export async function POST(request: Request) {
           { status: 400 }
         );
       }
-      if (isBlockedBetween(db, session.id, body.targetUserId)) {
+      if (await isBlockedBetween(db, session.id, body.targetUserId)) {
         return NextResponse.json(
           { ok: false, message: "Cannot share with this account." },
           { status: 403 }
         );
       }
-      const peer = db
-        .prepare("SELECT id, name, handle FROM users WHERE id = ?")
-        .get(body.targetUserId) as { id: string; name: string; handle: string } | undefined;
+      const peer = await db.get<{ id: string; name: string; handle: string }>(
+        "SELECT id, name, handle FROM users WHERE id = ?",
+        body.targetUserId
+      );
       if (!peer) {
         return NextResponse.json({ ok: false, message: "User not found." }, { status: 404 });
       }
 
-      const policy = checkDmPolicy(db, session.id, peer.id, peer.handle);
+      const policy = await checkDmPolicy(db, session.id, peer.id, peer.handle);
       if (!policy.allowed) {
         return NextResponse.json({ ok: false, message: policy.message }, { status: 403 });
       }
 
       const now = Date.now();
-      const channelId = getOrCreateDmChannel(db, session.id, peer, now);
+      const channelId = await getOrCreateDmChannel(db, session.id, peer, now);
       const msgId = `m-${crypto.randomUUID()}`;
-      db.prepare(
-        "INSERT INTO messages (id, channel_id, sender_name, body, created_at) VALUES (?, ?, ?, ?, ?)"
-      ).run(msgId, channelId, session.handle, text, now);
+      await db.run(
+        "INSERT INTO messages (id, channel_id, sender_name, body, created_at) VALUES (?, ?, ?, ?, ?)",
+        msgId,
+        channelId,
+        session.handle,
+        text,
+        now
+      );
 
-      const mutual = isMutualFollow(db, session.id, peer.id);
-      const chRow = db
-        .prepare("SELECT request_status, requester_id FROM channels WHERE id = ?")
-        .get(channelId) as { request_status: string; requester_id: string } | undefined;
+      const [mutual, chRow] = await Promise.all([
+        isMutualFollow(db, session.id, peer.id),
+        db.get<{ request_status: string; requester_id: string }>(
+          "SELECT request_status, requester_id FROM channels WHERE id = ?",
+          channelId
+        ),
+      ]);
       const isAccepted = chRow?.request_status === "accepted" || mutual;
 
       if (!isAccepted && chRow && chRow.requester_id && chRow.requester_id !== session.id) {
-        db.prepare("UPDATE channels SET request_status = 'accepted' WHERE id = ?").run(channelId);
+        await db.run(
+          "UPDATE channels SET request_status = 'accepted' WHERE id = ?",
+          channelId
+        );
       }
 
-      createNotification(
+      await createNotification(
         db,
         peer.id,
         session.id,
@@ -533,24 +618,20 @@ export async function POST(request: Request) {
           ? name
           : "";
         const peer = body.targetUserId
-          ? (db
-              .prepare("SELECT id, name, handle FROM users WHERE id = ?")
-              .get(body.targetUserId) as
-              | { id: string; name: string; handle: string }
-              | undefined)
+          ? await db.get<{ id: string; name: string; handle: string }>(
+              "SELECT id, name, handle FROM users WHERE id = ?",
+              body.targetUserId
+            )
           : handleLookup
-          ? (db
-              .prepare("SELECT id, name, handle FROM users WHERE lower(handle) = lower(?) LIMIT 1")
-              .get(handleLookup) as
-              | { id: string; name: string; handle: string }
-              | undefined)
-          : (db
-              .prepare(
-                "SELECT id, name, handle FROM users WHERE lower(handle) = lower(?) OR lower(name) = lower(?) LIMIT 1"
-              )
-              .get(`@${name}`, name) as
-              | { id: string; name: string; handle: string }
-              | undefined);
+          ? await db.get<{ id: string; name: string; handle: string }>(
+              "SELECT id, name, handle FROM users WHERE lower(handle) = lower(?) LIMIT 1",
+              handleLookup
+            )
+          : await db.get<{ id: string; name: string; handle: string }>(
+              "SELECT id, name, handle FROM users WHERE lower(handle) = lower(?) OR lower(name) = lower(?) LIMIT 1",
+              `@${name}`,
+              name
+            );
 
         if (!peer) {
           return NextResponse.json({ ok: false, message: "User not found." }, { status: 404 });
@@ -561,32 +642,34 @@ export async function POST(request: Request) {
             { status: 400 }
           );
         }
-        if (isBlockedBetween(db, session.id, peer.id)) {
+        if (await isBlockedBetween(db, session.id, peer.id)) {
           return NextResponse.json(
             { ok: false, message: "Cannot start a conversation with this account." },
             { status: 403 }
           );
         }
 
-        const policy = checkDmPolicy(db, session.id, peer.id, peer.handle);
+        const policy = await checkDmPolicy(db, session.id, peer.id, peer.handle);
         if (!policy.allowed) {
           return NextResponse.json({ ok: false, message: policy.message }, { status: 403 });
         }
 
-        const id = getOrCreateDmChannel(db, session.id, peer, now);
+        const id = await getOrCreateDmChannel(db, session.id, peer, now);
         return NextResponse.json({ ok: true, id });
       }
 
       const id = `community-${crypto.randomUUID()}`;
-      runInTransaction(db, () => {
-        db.prepare(
-          `INSERT INTO channels (id, kind, name, subtitle, members, pinned_message, request_status, requester_id, peer_a_id, peer_b_id)
-           VALUES (?, 'community', ?, ?, 1, '', 'accepted', ?, '', '')`
-        ).run(id, name, subtitle || "Community channel", session.id);
-        db.prepare(
-          "INSERT OR IGNORE INTO channel_members (channel_id, user_id, joined_at) VALUES (?, ?, ?)"
-        ).run(id, session.id, now);
-      });
+      await db.batch([
+        {
+          sql: `INSERT INTO channels (id, kind, name, subtitle, members, pinned_message, request_status, requester_id, peer_a_id, peer_b_id)
+                VALUES (?, 'community', ?, ?, 1, '', 'accepted', ?, '', '')`,
+          args: [id, name, subtitle || "Community channel", session.id],
+        },
+        {
+          sql: "INSERT OR IGNORE INTO channel_members (channel_id, user_id, joined_at) VALUES (?, ?, ?)",
+          args: [id, session.id, now],
+        },
+      ]);
       return NextResponse.json({ ok: true, id });
     }
 
@@ -595,13 +678,14 @@ export async function POST(request: Request) {
       return NextResponse.json({ ok: false }, { status: 400 });
     }
 
-    const ch = db
-      .prepare("SELECT * FROM channels WHERE id = ?")
-      .get(body.channelId) as unknown as ChannelRow | undefined;
+    const ch = await db.get<ChannelRow>(
+      "SELECT * FROM channels WHERE id = ?",
+      body.channelId
+    );
     if (!ch) {
       return NextResponse.json({ ok: false, message: "Conversation not found." }, { status: 404 });
     }
-    if (!isChannelParticipant(db, ch, session.id)) {
+    if (!(await isChannelParticipant(db, ch, session.id))) {
       return NextResponse.json(
         { ok: false, message: "Forbidden: you are not a member of this conversation." },
         { status: 403 }
@@ -609,7 +693,7 @@ export async function POST(request: Request) {
     }
     if (ch.kind === "dm") {
       const otherPeer = ch.peer_a_id === session.id ? ch.peer_b_id : ch.peer_a_id;
-      if (otherPeer && isBlockedBetween(db, session.id, otherPeer)) {
+      if (otherPeer && (await isBlockedBetween(db, session.id, otherPeer))) {
         return NextResponse.json(
           { ok: false, message: "You cannot message a blocked account." },
           { status: 403 }
@@ -619,22 +703,30 @@ export async function POST(request: Request) {
 
     const id = `m-${crypto.randomUUID()}`;
     const now = Date.now();
-    db.prepare(
-      "INSERT INTO messages (id, channel_id, sender_name, body, created_at) VALUES (?, ?, ?, ?, ?)"
-    ).run(id, body.channelId, session.handle, text, now);
+    await db.run(
+      "INSERT INTO messages (id, channel_id, sender_name, body, created_at) VALUES (?, ?, ?, ?, ?)",
+      id,
+      body.channelId,
+      session.handle,
+      text,
+      now
+    );
 
     if (ch.kind === "dm") {
       const recipientId = ch.peer_a_id === session.id ? ch.peer_b_id : ch.peer_a_id;
-      const mutual = recipientId ? isMutualFollow(db, session.id, recipientId) : false;
+      const mutual = recipientId ? await isMutualFollow(db, session.id, recipientId) : false;
       let isAccepted = ch.request_status === "accepted" || mutual;
 
       if (!isAccepted) {
         if (!ch.requester_id) {
-          db.prepare(
-            "UPDATE channels SET requester_id = ?, request_status = 'pending' WHERE id = ?"
-          ).run(session.id, body.channelId);
+          await db.run(
+            "UPDATE channels SET requester_id = ?, request_status = 'pending' WHERE id = ?",
+            session.id,
+            body.channelId
+          );
         } else if (ch.requester_id !== session.id) {
-          db.prepare("UPDATE channels SET request_status = 'accepted' WHERE id = ?").run(
+          await db.run(
+            "UPDATE channels SET request_status = 'accepted' WHERE id = ?",
             body.channelId
           );
           isAccepted = true;
@@ -642,7 +734,7 @@ export async function POST(request: Request) {
       }
 
       if (recipientId) {
-        createNotification(
+        await createNotification(
           db,
           recipientId,
           session.id,

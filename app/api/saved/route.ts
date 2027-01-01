@@ -11,11 +11,11 @@ export async function GET() {
     );
   }
 
-  const db = getDb();
+  const db = await getDb();
   const uid = session.id;
 
-  const posts = db
-    .prepare(
+  const [posts, reels] = await Promise.all([
+    db.all(
       `SELECT fp.id,
               fp.image_url AS imageUrl,
               fp.caption,
@@ -45,12 +45,14 @@ export async function GET() {
            )
          )
        ORDER BY ps.created_at DESC
-       LIMIT 120`
-    )
-    .all(uid, uid, uid, uid, uid);
-
-  const reels = db
-    .prepare(
+       LIMIT 120`,
+      uid,
+      uid,
+      uid,
+      uid,
+      uid
+    ),
+    db.all(
       `SELECT r.id,
               r.media_url AS mediaUrl,
               r.media_kind AS mediaKind,
@@ -80,9 +82,14 @@ export async function GET() {
            )
          )
        ORDER BY rs.created_at DESC, rs.rowid DESC
-       LIMIT 120`
-    )
-    .all(uid, uid, uid, uid, uid);
+       LIMIT 120`,
+      uid,
+      uid,
+      uid,
+      uid,
+      uid
+    ),
+  ]);
 
   return NextResponse.json({
     ok: true,

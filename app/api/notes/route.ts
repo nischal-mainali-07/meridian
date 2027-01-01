@@ -8,11 +8,11 @@ export async function GET() {
     return NextResponse.json({ ok: false, notes: [], highlights: [] }, { status: 401 });
   }
 
-  const db = getDb();
+  const db = await getDb();
   const uid = session.id;
 
-  const notes = db
-    .prepare(
+  const [notes, highlights] = await Promise.all([
+    db.all(
       `SELECT n.id, n.text, n.track_title AS trackTitle, n.track_artist AS trackArtist,
               n.spotify_id AS spotifyId, COALESCE(n.embed_kind, 'track') AS embedKind,
               n.expires_at AS expiresAt,
@@ -34,12 +34,15 @@ export async function GET() {
            )
          )
        ORDER BY CASE WHEN n.owner_id = ? THEN 0 ELSE 1 END, n.created_at DESC
-       LIMIT 20`
-    )
-    .all(Date.now(), uid, uid, uid, uid, uid);
-
-  const highlights = db
-    .prepare(
+       LIMIT 20`,
+      Date.now(),
+      uid,
+      uid,
+      uid,
+      uid,
+      uid
+    ),
+    db.all(
       `SELECT h.id, h.label, h.image_url AS imageUrl, COALESCE(h.media_kind, 'image') AS mediaKind, u.handle
        FROM highlights h
        JOIN users u ON u.id = h.owner_id
@@ -57,9 +60,13 @@ export async function GET() {
                )
              )
        ORDER BY h.position ASC
-       LIMIT 16`
-    )
-    .all(uid, uid, uid, uid);
+       LIMIT 16`,
+      uid,
+      uid,
+      uid,
+      uid
+    ),
+  ]);
 
   return NextResponse.json({ ok: true, notes, highlights });
 }

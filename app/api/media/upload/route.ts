@@ -3,8 +3,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { NextResponse } from "next/server";
 import { getSessionUser, isCrossOriginWrite } from "@/services/database-auth/auth";
-import { UPLOAD_DIR } from "@/services/database-auth/local-db";
+import {
+  cleanupOrphanedMediaFile,
+  getDb,
+  UPLOAD_DIR,
+} from "@/services/database-auth/local-db";
 import { checkRateLimit } from "@/services/database-auth/rate-limit";
+import {
+  getCloudinaryConfig,
+  signCloudinaryParams,
+  uploadBufferToCloudinary,
+} from "@/services/media/cloudinary";
 
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB
 const MAX_VIDEO_BYTES = 200 * 1024 * 1024; // 200 MB
@@ -122,7 +131,7 @@ function detectMediaMagicBytes(header: Uint8Array): MagicByteResult {
   return { allowed: false, reason: "unsupported" };
 }
 
-async function streamVerifiedUploadToDisk(
+async function handleVerifiedUploadStream(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   declaredSize?: number
 ): Promise<NextResponse> {
@@ -189,6 +198,73 @@ async function streamVerifiedUploadToDisk(
       },
       { status: 413 }
     );
+  }
+
+  const cloudCfg = getCloudinaryConfig();
+  if (cloudCfg) {
+    const parts: Buffer[] = [];
+    let total = 0;
+
+    for (const c of initialChunks) {
+      total += c.length;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return NextResponse.json(
+          {
+            ok: false,
+            message:
+              detected.kind === "video"
+                ? "Videos must be 200 MB or smaller."
+                : "Photos must be 15 MB or smaller.",
+          },
+          { status: 413 }
+        );
+      }
+      parts.push(c);
+    }
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const chunk = Buffer.from(value);
+      total += chunk.length;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return NextResponse.json(
+          {
+            ok: false,
+            message:
+              detected.kind === "video"
+                ? "Videos must be 200 MB or smaller."
+                : "Photos must be 15 MB or smaller.",
+          },
+          { status: 413 }
+        );
+      }
+      parts.push(chunk);
+    }
+
+    const fullBuffer = Buffer.concat(parts);
+    const uploaded = await uploadBufferToCloudinary(
+      cloudCfg,
+      fullBuffer,
+      detected.kind,
+      detected.ext
+    );
+    if (!uploaded.ok) {
+      return NextResponse.json(
+        { ok: false, message: uploaded.message },
+        { status: 400 }
+      );
+    }
+
+    return NextResponse.json({
+      ok: true,
+      url: uploaded.url,
+      kind: detected.kind,
+      bytes: fullBuffer.length,
+    });
   }
 
   fs.mkdirSync(UPLOAD_DIR, { recursive: true });
@@ -286,6 +362,47 @@ async function streamVerifiedUploadToDisk(
   }
 }
 
+/** Issues short-lived signed parameters for direct browser-to-Cloudinary streaming uploads. */
+export async function GET(request: Request) {
+  const session = await getSessionUser();
+  if (!session) {
+    return NextResponse.json(
+      { ok: false, message: "Please sign in to upload media." },
+      { status: 401 }
+    );
+  }
+
+  const rl = checkRateLimit(request, "upload_sign", 80, 5 * 60 * 1000, session.id);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { ok: false, message: `Too many uploads. Please wait ${rl.retryAfterSec}s.` },
+      { status: 429 }
+    );
+  }
+
+  const cfg = getCloudinaryConfig();
+  if (!cfg) {
+    return NextResponse.json({ ok: true, mode: "local" });
+  }
+
+  const { searchParams } = new URL(request.url);
+  const resourceType = searchParams.get("kind") === "video" ? "video" : "image";
+  const timestamp = Math.floor(Date.now() / 1000);
+  const folder = "meridian";
+  const signature = signCloudinaryParams({ folder, timestamp }, cfg.apiSecret);
+
+  return NextResponse.json({
+    ok: true,
+    mode: "cloudinary",
+    cloudName: cfg.cloudName,
+    apiKey: cfg.apiKey,
+    timestamp,
+    folder,
+    resourceType,
+    signature,
+  });
+}
+
 export async function POST(request: Request) {
   if (isCrossOriginWrite(request)) {
     return NextResponse.json({ ok: false, message: "Forbidden origin." }, { status: 403 });
@@ -309,7 +426,7 @@ export async function POST(request: Request) {
   try {
     const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
 
-    // Fast path: Direct raw binary streaming up to 200 MB (zero multipart RAM buffering)
+    // Fast path: Direct raw binary streaming up to 200 MB
     if (!contentType.startsWith("multipart/form-data")) {
       if (!request.body) {
         return NextResponse.json(
@@ -320,7 +437,7 @@ export async function POST(request: Request) {
       const rawLen = request.headers.get("content-length");
       const declaredSize =
         rawLen && /^\d+$/.test(rawLen) ? Number(rawLen) : undefined;
-      return await streamVerifiedUploadToDisk(
+      return await handleVerifiedUploadStream(
         request.body.getReader(),
         declaredSize
       );
@@ -336,11 +453,32 @@ export async function POST(request: Request) {
       );
     }
 
-    return await streamVerifiedUploadToDisk(file.stream().getReader(), file.size);
+    return await handleVerifiedUploadStream(file.stream().getReader(), file.size);
   } catch {
     return NextResponse.json(
       { ok: false, message: "Upload failed. Ensure the file is under 200 MB." },
       { status: 500 }
     );
+  }
+}
+
+/** Cleans up an unreferenced uploaded asset if rejected client-side (e.g. audio-only detection). */
+export async function DELETE(request: Request) {
+  if (isCrossOriginWrite(request)) {
+    return NextResponse.json({ ok: false }, { status: 403 });
+  }
+  const session = await getSessionUser();
+  if (!session) {
+    return NextResponse.json({ ok: false }, { status: 401 });
+  }
+  try {
+    const body = (await request.json()) as { url?: string };
+    if (body.url && body.url.includes("res.cloudinary.com/")) {
+      const db = await getDb();
+      await cleanupOrphanedMediaFile(db, body.url);
+    }
+    return NextResponse.json({ ok: true });
+  } catch {
+    return NextResponse.json({ ok: false }, { status: 400 });
   }
 }

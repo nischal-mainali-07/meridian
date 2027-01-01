@@ -16,86 +16,83 @@ export async function GET() {
     return NextResponse.json({ ok: false, reels: [] }, { status: 401 });
   }
 
-  const db = getDb();
+  const db = await getDb();
   const uid = session.id;
 
-  const rows = db
-    .prepare(
-      `SELECT r.*,
-              u.name AS author_name,
-              u.role AS author_role,
-              u.avatar_url AS live_avatar,
-              (SELECT COUNT(*) FROM reel_likes rl WHERE rl.reel_id = r.id) AS likes_count,
-              (SELECT COUNT(*) FROM reel_reposts rp WHERE rp.reel_id = r.id) AS reposts_count
-       FROM reels r
-       LEFT JOIN users u ON u.id = r.owner_id
-       LEFT JOIN user_settings us ON us.user_id = r.owner_id
-       WHERE NOT EXISTS (
-               SELECT 1 FROM blocked_users bu
-               WHERE (bu.blocker_id = ? AND bu.blocked_id = r.owner_id)
-                  OR (bu.blocker_id = r.owner_id AND bu.blocked_id = ?)
+  const rows = await db.all<Record<string, unknown>>(
+    `SELECT r.*,
+            u.name AS author_name,
+            u.role AS author_role,
+            u.avatar_url AS live_avatar,
+            (SELECT COUNT(*) FROM reel_likes rl WHERE rl.reel_id = r.id) AS likes_count,
+            (SELECT COUNT(*) FROM reel_reposts rp WHERE rp.reel_id = r.id) AS reposts_count
+     FROM reels r
+     LEFT JOIN users u ON u.id = r.owner_id
+     LEFT JOIN user_settings us ON us.user_id = r.owner_id
+     WHERE NOT EXISTS (
+             SELECT 1 FROM blocked_users bu
+             WHERE (bu.blocker_id = ? AND bu.blocked_id = r.owner_id)
+                OR (bu.blocker_id = r.owner_id AND bu.blocked_id = ?)
+           )
+       AND (
+             r.owner_id = ?
+             OR COALESCE(us.private_profile, 0) = 0
+             OR EXISTS (
+               SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = r.owner_id
              )
-         AND (
-               r.owner_id = ?
-               OR COALESCE(us.private_profile, 0) = 0
-               OR EXISTS (
-                 SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = r.owner_id
-               )
-             )
-       ORDER BY r.created_at DESC
-       LIMIT 60`
-    )
-    .all(uid, uid, uid, uid) as Array<Record<string, unknown>>;
+           )
+     ORDER BY r.created_at DESC
+     LIMIT 60`,
+    uid,
+    uid,
+    uid,
+    uid
+  );
 
   if (rows.length === 0) {
     return NextResponse.json({ ok: true, reels: [] });
   }
 
-  const likedIds = new Set(
-    (
-      db.prepare("SELECT reel_id FROM reel_likes WHERE user_id = ?").all(uid) as Array<{
-        reel_id: string;
-      }>
-    ).map((r) => r.reel_id)
-  );
-  const savedIds = new Set(
-    (
-      db.prepare("SELECT reel_id FROM reel_saves WHERE user_id = ?").all(uid) as Array<{
-        reel_id: string;
-      }>
-    ).map((r) => r.reel_id)
-  );
-  const repostedIds = new Set(
-    (
-      db.prepare("SELECT reel_id FROM reel_reposts WHERE user_id = ?").all(uid) as Array<{
-        reel_id: string;
-      }>
-    ).map((r) => r.reel_id)
-  );
-  const followedIds = new Set(
-    (
-      db.prepare("SELECT following_id FROM follows WHERE follower_id = ?").all(uid) as Array<{
-        following_id: string;
-      }>
-    ).map((r) => r.following_id)
-  );
-
   const reelIds = rows.map((r) => String(r.id));
   const placeholders = reelIds.map(() => "?").join(",");
-  const allComments = db
-    .prepare(
-      `SELECT id, reel_id AS reelId, author_handle AS user, body AS text, created_at AS createdAt
-       FROM reel_comments
-       WHERE reel_id IN (${placeholders})
-       ORDER BY created_at ASC`
-    )
-    .all(...reelIds) as Array<{
-    id: string;
-    reelId: string;
-    user: string;
-    text: string;
-    createdAt: number;
-  }>;
+
+  const [likedRows, savedRows, repostedRows, followedRows, allComments] =
+    await Promise.all([
+      db.all<{ reel_id: string }>(
+        "SELECT reel_id FROM reel_likes WHERE user_id = ?",
+        uid
+      ),
+      db.all<{ reel_id: string }>(
+        "SELECT reel_id FROM reel_saves WHERE user_id = ?",
+        uid
+      ),
+      db.all<{ reel_id: string }>(
+        "SELECT reel_id FROM reel_reposts WHERE user_id = ?",
+        uid
+      ),
+      db.all<{ following_id: string }>(
+        "SELECT following_id FROM follows WHERE follower_id = ?",
+        uid
+      ),
+      db.all<{
+        id: string;
+        reelId: string;
+        user: string;
+        text: string;
+        createdAt: number;
+      }>(
+        `SELECT id, reel_id AS reelId, author_handle AS user, body AS text, created_at AS createdAt
+         FROM reel_comments
+         WHERE reel_id IN (${placeholders})
+         ORDER BY created_at ASC`,
+        ...reelIds
+      ),
+    ]);
+
+  const likedIds = new Set(likedRows.map((r) => r.reel_id));
+  const savedIds = new Set(savedRows.map((r) => r.reel_id));
+  const repostedIds = new Set(repostedRows.map((r) => r.reel_id));
+  const followedIds = new Set(followedRows.map((r) => r.following_id));
 
   const commentsByReel = new Map<
     string,
@@ -107,7 +104,7 @@ export async function GET() {
       id: c.id,
       user: c.user,
       text: c.text,
-      createdAt: c.createdAt,
+      createdAt: Number(c.createdAt),
       canDelete: c.user.toLowerCase() === session.handle.toLowerCase(),
     });
     commentsByReel.set(c.reelId, list);
@@ -127,14 +124,14 @@ export async function GET() {
       ownerId,
       authorName: r.author_name ?? String(r.author_handle).replace("@", ""),
       authorRole: r.author_role ?? "CREATOR",
-      createdAt: r.created_at,
+      createdAt: Number(r.created_at),
       handle: r.author_handle,
       avatar: r.live_avatar || r.author_avatar,
       mediaUrl: r.media_url,
       mediaKind: r.media_kind,
       caption: r.caption,
       location: r.location,
-      durationSec: r.duration_sec,
+      durationSec: Number(r.duration_sec ?? 15),
       likes: Number(r.likes_count ?? 0),
       liked: likedIds.has(id),
       saved: savedIds.has(id),
@@ -167,7 +164,7 @@ export async function POST(request: Request) {
       { status: 429 }
     );
   }
-  const db = getDb();
+  const db = await getDb();
 
   try {
     const body = (await request.json()) as {
@@ -192,31 +189,36 @@ export async function POST(request: Request) {
     };
 
     if (body.action === "like" && body.reelId) {
-      const reel = db
-        .prepare("SELECT owner_id, caption FROM reels WHERE id = ?")
-        .get(body.reelId) as { owner_id: string; caption: string } | undefined;
+      const reel = await db.get<{ owner_id: string; caption: string }>(
+        "SELECT owner_id, caption FROM reels WHERE id = ?",
+        body.reelId
+      );
       if (!reel) return NextResponse.json({ ok: false }, { status: 404 });
-      if (!canViewUserContent(db, session.id, reel.owner_id)) {
+      if (!(await canViewUserContent(db, session.id, reel.owner_id))) {
         return NextResponse.json({ ok: false }, { status: 403 });
       }
 
-      const existing = db
-        .prepare("SELECT 1 FROM reel_likes WHERE reel_id = ? AND user_id = ?")
-        .get(body.reelId, session.id);
+      const existing = await db.get(
+        "SELECT 1 AS hit FROM reel_likes WHERE reel_id = ? AND user_id = ?",
+        body.reelId,
+        session.id
+      );
 
       let liked = false;
       if (existing) {
-        db.prepare("DELETE FROM reel_likes WHERE reel_id = ? AND user_id = ?").run(
+        await db.run(
+          "DELETE FROM reel_likes WHERE reel_id = ? AND user_id = ?",
           body.reelId,
           session.id
         );
       } else {
-        db.prepare("INSERT INTO reel_likes (reel_id, user_id) VALUES (?, ?)").run(
+        await db.run(
+          "INSERT INTO reel_likes (reel_id, user_id) VALUES (?, ?)",
           body.reelId,
           session.id
         );
         liked = true;
-        createNotification(
+        await createNotification(
           db,
           reel.owner_id,
           session.id,
@@ -226,86 +228,98 @@ export async function POST(request: Request) {
           `/feed?reel=${encodeURIComponent(body.reelId)}`
         );
       }
-      const likes = (
-        db.prepare("SELECT COUNT(*) as c FROM reel_likes WHERE reel_id = ?").get(body.reelId) as {
-          c: number;
-        }
-      ).c;
-      return NextResponse.json({ ok: true, liked, likes });
+      const likesRow = await db.get<{ c: number }>(
+        "SELECT COUNT(*) AS c FROM reel_likes WHERE reel_id = ?",
+        body.reelId
+      );
+      return NextResponse.json({ ok: true, liked, likes: Number(likesRow?.c ?? 0) });
     }
 
     if (body.action === "save" && body.reelId) {
-      const reel = db
-        .prepare("SELECT owner_id FROM reels WHERE id = ?")
-        .get(body.reelId) as { owner_id: string } | undefined;
+      const reel = await db.get<{ owner_id: string }>(
+        "SELECT owner_id FROM reels WHERE id = ?",
+        body.reelId
+      );
       if (!reel) return NextResponse.json({ ok: false }, { status: 404 });
-      if (!canViewUserContent(db, session.id, reel.owner_id)) {
+      if (!(await canViewUserContent(db, session.id, reel.owner_id))) {
         return NextResponse.json({ ok: false }, { status: 403 });
       }
 
-      const existing = db
-        .prepare("SELECT 1 FROM reel_saves WHERE reel_id = ? AND user_id = ?")
-        .get(body.reelId, session.id);
+      const existing = await db.get(
+        "SELECT 1 AS hit FROM reel_saves WHERE reel_id = ? AND user_id = ?",
+        body.reelId,
+        session.id
+      );
       let saved = false;
       if (existing) {
-        db.prepare("DELETE FROM reel_saves WHERE reel_id = ? AND user_id = ?").run(
+        await db.run(
+          "DELETE FROM reel_saves WHERE reel_id = ? AND user_id = ?",
           body.reelId,
           session.id
         );
       } else {
-        db.prepare(
-          "INSERT INTO reel_saves (reel_id, user_id, created_at) VALUES (?, ?, ?)"
-        ).run(body.reelId, session.id, Date.now());
+        await db.run(
+          "INSERT INTO reel_saves (reel_id, user_id, created_at) VALUES (?, ?, ?)",
+          body.reelId,
+          session.id,
+          Date.now()
+        );
         saved = true;
       }
       return NextResponse.json({ ok: true, saved });
     }
 
     if (body.action === "repost" && body.reelId) {
-      const reel = db
-        .prepare("SELECT owner_id FROM reels WHERE id = ?")
-        .get(body.reelId) as { owner_id: string } | undefined;
+      const reel = await db.get<{ owner_id: string }>(
+        "SELECT owner_id FROM reels WHERE id = ?",
+        body.reelId
+      );
       if (!reel) return NextResponse.json({ ok: false }, { status: 404 });
-      if (!canViewUserContent(db, session.id, reel.owner_id)) {
+      if (!(await canViewUserContent(db, session.id, reel.owner_id))) {
         return NextResponse.json({ ok: false }, { status: 403 });
       }
 
-      const existing = db
-        .prepare("SELECT 1 FROM reel_reposts WHERE reel_id = ? AND user_id = ?")
-        .get(body.reelId, session.id);
+      const existing = await db.get(
+        "SELECT 1 AS hit FROM reel_reposts WHERE reel_id = ? AND user_id = ?",
+        body.reelId,
+        session.id
+      );
       let reposted = false;
       if (existing) {
-        db.prepare("DELETE FROM reel_reposts WHERE reel_id = ? AND user_id = ?").run(
+        await db.run(
+          "DELETE FROM reel_reposts WHERE reel_id = ? AND user_id = ?",
           body.reelId,
           session.id
         );
       } else {
-        db.prepare("INSERT INTO reel_reposts (reel_id, user_id) VALUES (?, ?)").run(
+        await db.run(
+          "INSERT INTO reel_reposts (reel_id, user_id) VALUES (?, ?)",
           body.reelId,
           session.id
         );
         reposted = true;
       }
-      const reposts = (
-        db
-          .prepare("SELECT COUNT(*) as c FROM reel_reposts WHERE reel_id = ?")
-          .get(body.reelId) as { c: number }
-      ).c;
-      return NextResponse.json({ ok: true, reposted, reposts });
+      const repostsRow = await db.get<{ c: number }>(
+        "SELECT COUNT(*) AS c FROM reel_reposts WHERE reel_id = ?",
+        body.reelId
+      );
+      return NextResponse.json({ ok: true, reposted, reposts: Number(repostsRow?.c ?? 0) });
     }
 
     if (body.action === "comment" && body.reelId) {
-      const reel = db
-        .prepare("SELECT owner_id FROM reels WHERE id = ?")
-        .get(body.reelId) as { owner_id: string } | undefined;
+      const reel = await db.get<{ owner_id: string }>(
+        "SELECT owner_id FROM reels WHERE id = ?",
+        body.reelId
+      );
       if (!reel) return NextResponse.json({ ok: false }, { status: 404 });
-      if (!canViewUserContent(db, session.id, reel.owner_id)) {
+      if (!(await canViewUserContent(db, session.id, reel.owner_id))) {
         return NextResponse.json({ ok: false }, { status: 403 });
       }
       if (reel.owner_id !== session.id) {
-        const setting = db
-          .prepare("SELECT COALESCE(allow_comments, 'everyone') AS allow_comments FROM user_settings WHERE user_id = ?")
-          .get(reel.owner_id) as { allow_comments: string } | undefined;
+        const setting = await db.get<{ allow_comments: string }>(
+          "SELECT COALESCE(allow_comments, 'everyone') AS allow_comments FROM user_settings WHERE user_id = ?",
+          reel.owner_id
+        );
         const policy = setting?.allow_comments ?? "everyone";
         if (policy === "none") {
           return NextResponse.json(
@@ -315,9 +329,11 @@ export async function POST(request: Request) {
         }
         if (policy === "followers") {
           const isFollower = Boolean(
-            db
-              .prepare("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?")
-              .get(session.id, reel.owner_id)
+            await db.get(
+              "SELECT 1 AS hit FROM follows WHERE follower_id = ? AND following_id = ?",
+              session.id,
+              reel.owner_id
+            )
           );
           if (!isFollower) {
             return NextResponse.json(
@@ -333,11 +349,16 @@ export async function POST(request: Request) {
 
       const id = `rc-${crypto.randomUUID()}`;
       const createdAt = Date.now();
-      db.prepare(
-        "INSERT INTO reel_comments (id, reel_id, author_handle, body, created_at) VALUES (?, ?, ?, ?, ?)"
-      ).run(id, body.reelId, session.handle, text, createdAt);
+      await db.run(
+        "INSERT INTO reel_comments (id, reel_id, author_handle, body, created_at) VALUES (?, ?, ?, ?, ?)",
+        id,
+        body.reelId,
+        session.handle,
+        text,
+        createdAt
+      );
 
-      createNotification(
+      await createNotification(
         db,
         reel.owner_id,
         session.id,
@@ -358,16 +379,17 @@ export async function POST(request: Request) {
     }
 
     if (body.action === "deleteComment" && body.commentId) {
-      const row = db
-        .prepare(
-          `SELECT rc.id, rc.author_handle, r.owner_id
-           FROM reel_comments rc
-           JOIN reels r ON r.id = rc.reel_id
-           WHERE rc.id = ?`
-        )
-        .get(body.commentId) as
-        | { id: string; author_handle: string; owner_id: string }
-        | undefined;
+      const row = await db.get<{
+        id: string;
+        author_handle: string;
+        owner_id: string;
+      }>(
+        `SELECT rc.id, rc.author_handle, r.owner_id
+         FROM reel_comments rc
+         JOIN reels r ON r.id = rc.reel_id
+         WHERE rc.id = ?`,
+        body.commentId
+      );
       if (!row) return NextResponse.json({ ok: false }, { status: 404 });
       if (
         row.author_handle.toLowerCase() !== session.handle.toLowerCase() &&
@@ -375,30 +397,38 @@ export async function POST(request: Request) {
       ) {
         return NextResponse.json({ ok: false }, { status: 403 });
       }
-      db.prepare("DELETE FROM reel_comments WHERE id = ?").run(body.commentId);
+      await db.run("DELETE FROM reel_comments WHERE id = ?", body.commentId);
       return NextResponse.json({ ok: true });
     }
 
     if (body.action === "report" && body.reelId) {
-      const reel = db
-        .prepare("SELECT owner_id FROM reels WHERE id = ?")
-        .get(body.reelId) as { owner_id: string } | undefined;
+      const reel = await db.get<{ owner_id: string }>(
+        "SELECT owner_id FROM reels WHERE id = ?",
+        body.reelId
+      );
       if (!reel) return NextResponse.json({ ok: false }, { status: 404 });
       const reason = sanitizeText(body.reason ?? "Inappropriate content", 120);
-      db.prepare(
-        "INSERT INTO reel_reports (id, reel_id, reporter_id, reason, created_at) VALUES (?, ?, ?, ?, ?)"
-      ).run(`rep-${crypto.randomUUID()}`, body.reelId, session.id, reason, Date.now());
+      await db.run(
+        "INSERT INTO reel_reports (id, reel_id, reporter_id, reason, created_at) VALUES (?, ?, ?, ?, ?)",
+        `rep-${crypto.randomUUID()}`,
+        body.reelId,
+        session.id,
+        reason,
+        Date.now()
+      );
       return NextResponse.json({ ok: true, message: "Report submitted for review." });
     }
 
     if (body.action === "delete" && body.reelId) {
-      const reel = db
-        .prepare("SELECT media_url FROM reels WHERE id = ? AND owner_id = ?")
-        .get(body.reelId, session.id) as { media_url: string } | undefined;
+      const reel = await db.get<{ media_url: string }>(
+        "SELECT media_url FROM reels WHERE id = ? AND owner_id = ?",
+        body.reelId,
+        session.id
+      );
       if (!reel) return NextResponse.json({ ok: false }, { status: 404 });
 
-      db.prepare("DELETE FROM reels WHERE id = ? AND owner_id = ?").run(body.reelId, session.id);
-      cleanupOrphanedMediaFile(db, reel.media_url);
+      await db.run("DELETE FROM reels WHERE id = ? AND owner_id = ?", body.reelId, session.id);
+      await cleanupOrphanedMediaFile(db, reel.media_url);
       return NextResponse.json({ ok: true });
     }
 
@@ -412,10 +442,9 @@ export async function POST(request: Request) {
       }
       const dur = Math.min(180, Math.max(1, Math.round(Number(body.durationSec) || 15)));
       const id = `rl-${crypto.randomUUID()}`;
-      db.prepare(
+      await db.run(
         `INSERT INTO reels (id, owner_id, author_handle, author_avatar, media_url, media_kind, caption, location, duration_sec, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id,
         session.id,
         session.handle,

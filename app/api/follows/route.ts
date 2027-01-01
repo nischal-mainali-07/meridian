@@ -5,24 +5,30 @@ import {
   createNotification,
   getDb,
   isBlockedBetween,
-  runInTransaction,
+  type DbExecutor,
 } from "@/services/database-auth/local-db";
 import { checkRateLimit } from "@/services/database-auth/rate-limit";
 
-function syncUserFollowCounts(db: ReturnType<typeof getDb>, userId: string) {
-  const followers = (
-    db.prepare("SELECT COUNT(*) AS c FROM follows WHERE following_id = ?").get(userId) as {
-      c: number;
-    }
-  ).c;
-  const following = (
-    db.prepare("SELECT COUNT(*) AS c FROM follows WHERE follower_id = ?").get(userId) as {
-      c: number;
-    }
-  ).c;
-  db.prepare(
-    "UPDATE users SET followers_count = ?, following_count = ? WHERE id = ?"
-  ).run(String(followers), following, userId);
+async function syncUserFollowCounts(
+  db: DbExecutor,
+  userId: string
+): Promise<{ followers: number; following: number }> {
+  const followersRow = await db.get<{ c: number }>(
+    "SELECT COUNT(*) AS c FROM follows WHERE following_id = ?",
+    userId
+  );
+  const followingRow = await db.get<{ c: number }>(
+    "SELECT COUNT(*) AS c FROM follows WHERE follower_id = ?",
+    userId
+  );
+  const followers = Number(followersRow?.c ?? 0);
+  const following = Number(followingRow?.c ?? 0);
+  await db.run(
+    "UPDATE users SET followers_count = ?, following_count = ? WHERE id = ?",
+    String(followers),
+    following,
+    userId
+  );
   return { followers, following };
 }
 
@@ -32,7 +38,7 @@ export async function GET(request: Request) {
     return NextResponse.json({ ok: false, users: [] }, { status: 401 });
   }
 
-  const db = getDb();
+  const db = await getDb();
   const myId = session.id;
   const { searchParams } = new URL(request.url);
   const listKind = searchParams.get("list"); // "followers" | "following" | null
@@ -42,38 +48,43 @@ export async function GET(request: Request) {
   // Mode 1: Followers or Following list for a specific profile
   if (listKind === "followers" || listKind === "following") {
     const owner = requestedUserId
-      ? (db
-          .prepare("SELECT id, handle, name FROM users WHERE id = ?")
-          .get(requestedUserId) as { id: string; handle: string; name: string } | undefined)
+      ? await db.get<{ id: string; handle: string; name: string }>(
+          "SELECT id, handle, name FROM users WHERE id = ?",
+          requestedUserId
+        )
       : requestedHandle
-      ? (db
-          .prepare("SELECT id, handle, name FROM users WHERE lower(handle) = lower(?)")
-          .get(requestedHandle.startsWith("@") ? requestedHandle : `@${requestedHandle}`) as
-          | { id: string; handle: string; name: string }
-          | undefined)
-      : (db
-          .prepare("SELECT id, handle, name FROM users WHERE id = ?")
-          .get(myId) as { id: string; handle: string; name: string } | undefined);
+      ? await db.get<{ id: string; handle: string; name: string }>(
+          "SELECT id, handle, name FROM users WHERE lower(handle) = lower(?)",
+          requestedHandle.startsWith("@") ? requestedHandle : `@${requestedHandle}`
+        )
+      : await db.get<{ id: string; handle: string; name: string }>(
+          "SELECT id, handle, name FROM users WHERE id = ?",
+          myId
+        );
 
-    if (!owner || (owner.id !== myId && isBlockedBetween(db, myId, owner.id))) {
+    if (!owner || (owner.id !== myId && (await isBlockedBetween(db, myId, owner.id)))) {
       return NextResponse.json(
         { ok: false, message: "Profile unavailable.", users: [] },
         { status: 404 }
       );
     }
 
-    const followersCount = (
-      db.prepare("SELECT COUNT(*) AS c FROM follows WHERE following_id = ?").get(owner.id) as {
-        c: number;
-      }
-    ).c;
-    const followingCount = (
-      db.prepare("SELECT COUNT(*) AS c FROM follows WHERE follower_id = ?").get(owner.id) as {
-        c: number;
-      }
-    ).c;
+    const [followersRow, followingRow, allowed] = await Promise.all([
+      db.get<{ c: number }>(
+        "SELECT COUNT(*) AS c FROM follows WHERE following_id = ?",
+        owner.id
+      ),
+      db.get<{ c: number }>(
+        "SELECT COUNT(*) AS c FROM follows WHERE follower_id = ?",
+        owner.id
+      ),
+      canViewUserContent(db, myId, owner.id),
+    ]);
 
-    if (!canViewUserContent(db, myId, owner.id)) {
+    const followersCount = Number(followersRow?.c ?? 0);
+    const followingCount = Number(followingRow?.c ?? 0);
+
+    if (!allowed) {
       return NextResponse.json({
         ok: true,
         locked: true,
@@ -91,25 +102,29 @@ export async function GET(request: Request) {
         ? "JOIN follows f ON f.follower_id = u.id WHERE f.following_id = ?"
         : "JOIN follows f ON f.following_id = u.id WHERE f.follower_id = ?";
 
-    const rows = db
-      .prepare(
-        `SELECT u.id,
-                u.name,
-                u.handle,
-                u.role,
-                u.avatar_url AS avatarUrl,
-                EXISTS(SELECT 1 FROM follows mf WHERE mf.follower_id = ? AND mf.following_id = u.id) AS isFollowing,
-                EXISTS(SELECT 1 FROM follows tf WHERE tf.follower_id = u.id AND tf.following_id = ?) AS followsMe
-         FROM users u
-         ${joinSql}
-           AND NOT EXISTS (
-             SELECT 1 FROM blocked_users bu
-             WHERE (bu.blocker_id = ? AND bu.blocked_id = u.id)
-                OR (bu.blocker_id = u.id AND bu.blocked_id = ?)
-           )
-         ORDER BY CASE WHEN u.id = ? THEN 0 ELSE 1 END, f.created_at DESC`
-      )
-      .all(myId, myId, owner.id, myId, myId, myId) as Array<Record<string, unknown>>;
+    const rows = await db.all<Record<string, unknown>>(
+      `SELECT u.id,
+              u.name,
+              u.handle,
+              u.role,
+              u.avatar_url AS avatarUrl,
+              EXISTS(SELECT 1 FROM follows mf WHERE mf.follower_id = ? AND mf.following_id = u.id) AS isFollowing,
+              EXISTS(SELECT 1 FROM follows tf WHERE tf.follower_id = u.id AND tf.following_id = ?) AS followsMe
+       FROM users u
+       ${joinSql}
+         AND NOT EXISTS (
+           SELECT 1 FROM blocked_users bu
+           WHERE (bu.blocker_id = ? AND bu.blocked_id = u.id)
+              OR (bu.blocker_id = u.id AND bu.blocked_id = ?)
+         )
+       ORDER BY CASE WHEN u.id = ? THEN 0 ELSE 1 END, f.created_at DESC`,
+      myId,
+      myId,
+      owner.id,
+      myId,
+      myId,
+      myId
+    );
 
     const users = rows.map((u) => ({
       id: String(u.id),
@@ -135,28 +150,32 @@ export async function GET(request: Request) {
   }
 
   // Mode 2: Suggested people sidebar on /home
-  const users = db
-    .prepare(
-      `SELECT u.id, u.name, u.handle, u.role, u.avatar_url AS avatarUrl,
-              (SELECT COUNT(*) FROM follows f WHERE f.following_id = u.id) AS followers,
-              EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = u.id) AS isFollowing,
-              EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = u.id AND f.following_id = ?) AS followsMe
-       FROM users u
-       WHERE u.id != ?
-         AND NOT EXISTS (
-           SELECT 1 FROM blocked_users bu
-           WHERE (bu.blocker_id = ? AND bu.blocked_id = u.id)
-              OR (bu.blocker_id = u.id AND bu.blocked_id = ?)
-         )
-       ORDER BY followers DESC, u.created_at DESC
-       LIMIT 15`
-    )
-    .all(myId, myId, myId, myId, myId)
-    .map((u) => ({
-      ...(u as Record<string, unknown>),
-      isFollowing: Boolean((u as Record<string, unknown>).isFollowing),
-      followsMe: Boolean((u as Record<string, unknown>).followsMe),
-    }));
+  const rows = await db.all<Record<string, unknown>>(
+    `SELECT u.id, u.name, u.handle, u.role, u.avatar_url AS avatarUrl,
+            (SELECT COUNT(*) FROM follows f WHERE f.following_id = u.id) AS followers,
+            EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = u.id) AS isFollowing,
+            EXISTS(SELECT 1 FROM follows f WHERE f.follower_id = u.id AND f.following_id = ?) AS followsMe
+     FROM users u
+     WHERE u.id != ?
+       AND NOT EXISTS (
+         SELECT 1 FROM blocked_users bu
+         WHERE (bu.blocker_id = ? AND bu.blocked_id = u.id)
+            OR (bu.blocker_id = u.id AND bu.blocked_id = ?)
+       )
+     ORDER BY followers DESC, u.created_at DESC
+     LIMIT 15`,
+    myId,
+    myId,
+    myId,
+    myId,
+    myId
+  );
+
+  const users = rows.map((u) => ({
+    ...u,
+    isFollowing: Boolean(u.isFollowing),
+    followsMe: Boolean(u.followsMe),
+  }));
 
   return NextResponse.json({ ok: true, users });
 }
@@ -183,7 +202,7 @@ export async function POST(request: Request) {
       targetUserId?: string;
       targetHandle?: string;
     };
-    const db = getDb();
+    const db = await getDb();
     const rawHandle = body.targetHandle?.trim();
     const normalizedHandle = rawHandle
       ? rawHandle.startsWith("@")
@@ -192,19 +211,21 @@ export async function POST(request: Request) {
       : "";
 
     const target = body.targetUserId
-      ? (db.prepare("SELECT id, handle FROM users WHERE id = ?").get(body.targetUserId) as
-          | { id: string; handle: string }
-          | undefined)
+      ? await db.get<{ id: string; handle: string }>(
+          "SELECT id, handle FROM users WHERE id = ?",
+          body.targetUserId
+        )
       : normalizedHandle
-      ? (db
-          .prepare("SELECT id, handle FROM users WHERE lower(handle) = lower(?)")
-          .get(normalizedHandle) as { id: string; handle: string } | undefined)
+      ? await db.get<{ id: string; handle: string }>(
+          "SELECT id, handle FROM users WHERE lower(handle) = lower(?)",
+          normalizedHandle
+        )
       : undefined;
 
     if (!target || target.id === session.id) {
       return NextResponse.json({ ok: false, message: "Invalid target user." }, { status: 400 });
     }
-    if (isBlockedBetween(db, session.id, target.id)) {
+    if (await isBlockedBetween(db, session.id, target.id)) {
       return NextResponse.json({ ok: false, message: "Cannot follow this account." }, { status: 403 });
     }
 
@@ -212,27 +233,33 @@ export async function POST(request: Request) {
 
     // Owner removing a follower from their own Followers modal
     if (mode === "removeFollower") {
-      const counts = runInTransaction(db, () => {
-        db.prepare("DELETE FROM follows WHERE follower_id = ? AND following_id = ?").run(
+      const counts = await db.transaction(async (tx) => {
+        await tx.run(
+          "DELETE FROM follows WHERE follower_id = ? AND following_id = ?",
           target.id,
           session.id
         );
-        db.prepare(
+        await tx.run(
           `DELETE FROM notifications
            WHERE recipient_id = ?
              AND type = 'follows'
-             AND (actor_id = ? OR lower(actor_handle) = lower(?))`
-        ).run(session.id, target.id, target.handle);
+             AND (actor_id = ? OR lower(actor_handle) = lower(?))`,
+          session.id,
+          target.id,
+          target.handle
+        );
 
-        const mine = syncUserFollowCounts(db, session.id);
-        const theirs = syncUserFollowCounts(db, target.id);
+        const mine = await syncUserFollowCounts(tx, session.id);
+        const theirs = await syncUserFollowCounts(tx, target.id);
         return { mine, theirs };
       });
 
       const stillFollowingThem = Boolean(
-        db
-          .prepare("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?")
-          .get(session.id, target.id)
+        await db.get(
+          "SELECT 1 AS hit FROM follows WHERE follower_id = ? AND following_id = ?",
+          session.id,
+          target.id
+        )
       );
 
       return NextResponse.json({
@@ -248,32 +275,41 @@ export async function POST(request: Request) {
     }
 
     const existing = Boolean(
-      db
-        .prepare("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?")
-        .get(session.id, target.id)
+      await db.get(
+        "SELECT 1 AS hit FROM follows WHERE follower_id = ? AND following_id = ?",
+        session.id,
+        target.id
+      )
     );
 
     const shouldFollow =
       mode === "follow" ? true : mode === "unfollow" ? false : !existing;
 
-    const counts = runInTransaction(db, () => {
+    const counts = await db.transaction(async (tx) => {
       if (!shouldFollow) {
-        db.prepare("DELETE FROM follows WHERE follower_id = ? AND following_id = ?").run(
+        await tx.run(
+          "DELETE FROM follows WHERE follower_id = ? AND following_id = ?",
           session.id,
           target.id
         );
-        db.prepare(
+        await tx.run(
           `DELETE FROM notifications
            WHERE recipient_id = ?
              AND type = 'follows'
-             AND (actor_id = ? OR lower(actor_handle) = lower(?))`
-        ).run(target.id, session.id, session.handle);
+             AND (actor_id = ? OR lower(actor_handle) = lower(?))`,
+          target.id,
+          session.id,
+          session.handle
+        );
       } else if (!existing) {
-        db.prepare(
-          "INSERT INTO follows (follower_id, following_id, created_at) VALUES (?, ?, ?)"
-        ).run(session.id, target.id, Date.now());
-        createNotification(
-          db,
+        await tx.run(
+          "INSERT INTO follows (follower_id, following_id, created_at) VALUES (?, ?, ?)",
+          session.id,
+          target.id,
+          Date.now()
+        );
+        await createNotification(
+          tx,
           target.id,
           session.id,
           session.handle,
@@ -283,8 +319,8 @@ export async function POST(request: Request) {
         );
       }
 
-      const mine = syncUserFollowCounts(db, session.id);
-      const theirs = syncUserFollowCounts(db, target.id);
+      const mine = await syncUserFollowCounts(tx, session.id);
+      const theirs = await syncUserFollowCounts(tx, target.id);
       return { mine, theirs };
     });
 
